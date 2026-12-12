@@ -121,9 +121,11 @@ kernel.def target(@dflash_wave32) @dflash_tap_hc_mean(%workload_count: index) {
 // Tail-2048 warm planner: builds compact (source_token, owner, position, rotary_pos)
 // list covering at most the last 2048 accepted tokens of each span (matching DFlash2's
 // 2048 sliding window so prefill chunks >2048 skip warming stale prefix tokens).
-kernel.def @dflash_warm_plan() {
+// Parallelized across 256 threads per workgroup (eliminates 2048-iter single-thread stall).
+kernel.def target(@dflash_wave32) @dflash_warm_plan() {
   %c1 = index.constant 1 : index
-  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%accepted_arg: buffer, %target_tokens_arg: buffer, %tail_epoch_arg: buffer, %tail_info_arg: buffer) {
   %accepted, %target_tokens, %tail_epoch, %tail_info = buffer.assume.noalias %accepted_arg, %target_tokens_arg, %tail_epoch_arg, %tail_info_arg : buffer, buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
@@ -134,8 +136,10 @@ kernel.def @dflash_warm_plan() {
   %spans = buffer.view %accepted[%records_origin] : buffer -> view<[%capacity]x6xi32>
   %out_header = buffer.view %tail_epoch[%origin] : buffer -> view<3xi32>
   %info = buffer.view %tail_info[%origin] : buffer -> view<[%capacity]x4xi32>
+  %thread = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
   %c2048 = index.constant 2048 : index
   %c0_i32 = scalar.constant 0 : i32
   %span_word = view.load %header[1] : view<3xi32> -> i32
@@ -156,7 +160,7 @@ kernel.def @dflash_warm_plan() {
       %skip_raw = index.sub %len, %c2048 : index
       %skip = scf.select %over, %skip_raw, %c0 : index
       %keep = index.sub %len, %skip : index
-      %end_cur = scf.for %k = [%c0 to %keep step %c1](%dst = %cursor : index) -> (index) {
+      scf.for %k = [%thread to %keep step %c256] {
         %rel = index.add %skip, %k : index
         %rel_word = index.cast %rel : index to i32
         %src_tok = index.add %begin, %rel : index
@@ -165,24 +169,27 @@ kernel.def @dflash_warm_plan() {
         %pos = scalar.addi %pos_word, %rel_word : i32
         %linear = scalar.addi %src_pos_word, %rel_word : i32
         %rot_pos = func.call @qwen38_input_position(%mixed, %capacity, %target_tokens, %src_tok_b, %c0, %linear) : (index, index, buffer, index, index, i32) -> (i32)
-        %dst_b = index.assume %dst [range(%dst, 0, 32767), lt(%dst, %capacity)] : index
+        %dst_raw = index.add %cursor, %k : index
+        %dst_b = index.assume %dst_raw [range(%dst_raw, 0, 32767), lt(%dst_raw, %capacity)] : index
         view.store %src_tok_word, %info[%dst_b, 0] : i32, view<[%capacity]x4xi32>
         view.store %owner_word, %info[%dst_b, 1] : i32, view<[%capacity]x4xi32>
         view.store %pos, %info[%dst_b, 2] : i32, view<[%capacity]x4xi32>
         view.store %rot_pos, %info[%dst_b, 3] : i32, view<[%capacity]x4xi32>
-        %inc = index.add %dst_b, %c1 : index
-        scf.yield %inc : index
       }
+      %end_cur = index.add %cursor, %keep : index
       scf.yield %end_cur : index
     } else {
       scf.yield %cursor : index
     }
     scf.yield %next_cursor : index
   }
-  %total_word = index.cast %total : index to i32
-  view.store %total_word, %out_header[0] : i32, view<3xi32>
-  view.store %span_word, %out_header[1] : i32, view<3xi32>
-  view.store %c0_i32, %out_header[2] : i32, view<3xi32>
+  %is_t0 = index.cmp eq, %thread, %c0 : index
+  scf.if %is_t0 {
+    %total_word = index.cast %total : index to i32
+    view.store %total_word, %out_header[0] : i32, view<3xi32>
+    view.store %span_word, %out_header[1] : i32, view<3xi32>
+    view.store %c0_i32, %out_header[2] : i32, view<3xi32>
+  }
   kernel.return
 }
 

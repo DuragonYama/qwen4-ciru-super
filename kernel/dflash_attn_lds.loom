@@ -57,12 +57,13 @@ func.def inline @dflash_attn_step(%qv: vector<4xf32>, %kf: vector<4xf32>, %vf: v
 // All 4 waves cooperatively load 4 ring K/V vectors (vector<4xf16>) per barrier into 2 KB LDS,
 // then update all 8 block queries held in registers with exact per-token SWA-2048 masking.
 // Split 0 also scores the 8 non-causal in-block K/V tokens.
-kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: index) {
+kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: index, %num_splits_grid: index) {
   %ckvh = index.constant 2 : index
-  %cS = index.constant 16 : index
+  %c16_lim = index.constant 16 : index
+  %ns_clamped = index.min %num_splits_grid, %c16_lim : index
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
-  kernel.launch.config workgroups(%live_halves, %ckvh, %cS) workgroup_size(%threads, %c1, %c1) : index
+  kernel.launch.config workgroups(%live_halves, %ckvh, %ns_clamped) workgroup_size(%threads, %c1, %c1) : index
 } launch(%layer_arg: index, %block_epoch_arg: buffer, %span_meta_arg: buffer, %q_arg: buffer, %bk_arg: buffer, %bv_arg: buffer, %carry_arg: buffer, %pacc_arg: buffer, %pml_arg: buffer) {
   %block_epoch, %span_meta, %q_buf, %bk_buf, %bv_buf, %carry, %pacc, %pml = buffer.assume.noalias %block_epoch_arg, %span_meta_arg, %q_arg, %bk_arg, %bv_arg, %carry_arg, %pacc_arg, %pml_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
@@ -72,7 +73,9 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: inde
   %layer = index.assume %layer_arg [range(%layer_arg, 0, 4)] : index
   %wg_x = kernel.workgroup.id<x> : index
   %kh = kernel.workgroup.id<y> : index
-  %split = kernel.workgroup.id<z> : index
+  %c15_lim = index.constant 15 : index
+  %split_raw = kernel.workgroup.id<z> : index
+  %split = index.min %split_raw, %c15_lim : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %origin = index.constant 0 : offset
@@ -166,8 +169,12 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: inde
     // Union context key range across the block: [cs0, block_pos)
     %ctx_total_raw = index.sub %block_pos, %cs0 : index
     %ctx_total = index.assume %ctx_total_raw [range(%ctx_total_raw, 0, 2048)] : index
-    %per_p = index.add %ctx_total, %c15 : index
-    %per = index.div %per_p, %c16 : index
+    %ns_raw = kernel.workgroup.count<z> : index
+    %ns_hi = index.min %ns_raw, %c16 : index
+    %num_splits = index.max %ns_hi, %c1 : index
+    %ns_m1 = index.sub %num_splits, %c1 : index
+    %per_p = index.add %ctx_total, %ns_m1 : index
+    %per = index.div %per_p, %num_splits : index
     %k_lo_raw = index.mul %split, %per : index
     %k_start = index.min %k_lo_raw, %ctx_total : index
     %k_hi_raw = index.add %k_lo_raw, %per : index
@@ -309,7 +316,7 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: inde
   kernel.return
 }
 
-// Stage 2: Merge 16 splits per (block token, Q head) and write BF16 [tokens, 4096].
+// Stage 2: Merge adaptive num_splits (1..16) per (block token, Q head) and write BF16 [tokens, 4096].
 kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_combine(%live_tokens: index) {
   %cqh = index.constant 16 : index
   %threads = index.constant 32 : index
@@ -327,13 +334,25 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_combine(%live_tokens: in
   %end_w = view.load %bheader[0] : view<3xi32> -> i32
   %end_v = index.cast %end_w : i32 to index
   %end = index.assume %end_v [range(%end_v, 0, %max_tokens)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %lh_c = index.div %end, %c8 : index
+  %lh_gt2 = index.cmp ugt, %lh_c, %c2 : index
+  %lh_gt4 = index.cmp ugt, %lh_c, %c4 : index
+  %lh_gt8 = index.cmp ugt, %lh_c, %c8 : index
+  %sp_a = scf.select %lh_gt2, %c8, %c16 : index
+  %sp_b = scf.select %lh_gt4, %c4, %sp_a : index
+  %num_splits_r = scf.select %lh_gt8, %c2, %sp_b : index
+  %num_splits = index.min %num_splits_r, %c16 : index
   %first = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
   %qh = kernel.workgroup.id<y> : index
   %lane = kernel.subgroup.lane.id : index
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c16 = index.constant 16 : index
   %zero_f = scalar.constant 0.0 : f32
   %one_f = scalar.constant 1.0 : f32
   %neg = scalar.constant -3.0e38 : f32
@@ -342,18 +361,20 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_combine(%live_tokens: in
   %pml_v = buffer.view %pml[%origin] : buffer -> view<[%max_tokens]x16x16x2xf32>
   %out_v = buffer.view %out[%origin] : buffer -> view<[%max_tokens]x16x32x4xbf16>
   scf.for %tok = [%first to %end step %workers] {
-    %gm = scf.for %s = [%c0 to %c16 step %c1](%mx = %neg : f32) -> (f32) {
-      %ms = view.load %pml_v[%tok, %qh, %s, 0] : view<[%max_tokens]x16x16x2xf32> -> f32
+    %gm = scf.for %s = [%c0 to %num_splits step %c1](%mx = %neg : f32) -> (f32) {
+      %sb = index.min %s, %c15 : index
+      %ms = view.load %pml_v[%tok, %qh, %sb, 0] : view<[%max_tokens]x16x16x2xf32> -> f32
       %nm = scalar.maxnumf %mx, %ms : f32
       scf.yield %nm : f32
     }
-    %tl, %ta = scf.for %s = [%c0 to %c16 step %c1](%l = %zero_f : f32, %a = %zv4 : vector<4xf32>) -> (f32, vector<4xf32>) {
-      %ms = view.load %pml_v[%tok, %qh, %s, 0] : view<[%max_tokens]x16x16x2xf32> -> f32
-      %ls = view.load %pml_v[%tok, %qh, %s, 1] : view<[%max_tokens]x16x16x2xf32> -> f32
+    %tl, %ta = scf.for %s = [%c0 to %num_splits step %c1](%l = %zero_f : f32, %a = %zv4 : vector<4xf32>) -> (f32, vector<4xf32>) {
+      %sb = index.min %s, %c15 : index
+      %ms = view.load %pml_v[%tok, %qh, %sb, 0] : view<[%max_tokens]x16x16x2xf32> -> f32
+      %ls = view.load %pml_v[%tok, %qh, %sb, 1] : view<[%max_tokens]x16x16x2xf32> -> f32
       %dm = scalar.subf %ms, %gm : f32
       %fw = scalar.expf<afn> %dm : f32
       %nl = scalar.fmaf %ls, %fw, %l : f32
-      %as = vector.load %pacc_v[%tok, %qh, %s, %lane, %c0] : view<[%max_tokens]x16x16x32x4xf32> -> vector<4xf32>
+      %as = vector.load %pacc_v[%tok, %qh, %sb, %lane, %c0] : view<[%max_tokens]x16x16x32x4xf32> -> vector<4xf32>
       %fwv = vector.splat %fw : vector<4xf32>
       %na = vector.fmaf %as, %fwv, %a : vector<4xf32>
       scf.yield %nl, %na : f32, vector<4xf32>

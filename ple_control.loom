@@ -62,8 +62,11 @@ template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buff
   %single_selected = scalar.cmpi eq, %target_stage, %single_target : i32
   %one_row = scalar.andi %single_recorded, %single_selected : i1
   %base_prefix = scf.select %one_row, %single_prefix, %layout_prefix : i32
-  // Provider bytes 88..95 hold the optional lone-prompt wide_target & wide_prefix.
-  %wide_offset = index.constant 88 : offset
+  // Provider bytes 88..95 (ordinary) and 144..151 (mixed vision) hold the
+  // optional lone-prompt wide_target & wide_prefix handles.
+  %ord_wide_offset = index.constant 88 : offset
+  %mix_wide_offset = index.constant 144 : offset
+  %wide_offset = scf.select %mixed, %mix_wide_offset, %ord_wide_offset : offset
   %wide_origin = index.add %provider_origin, %wide_offset : offset
   %wide_words = buffer.view %control_state[%wide_origin] : buffer -> view<2xi32>
   %wide_target = view.load %wide_words[0] : view<2xi32> -> i32
@@ -126,15 +129,15 @@ template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buff
       // I/O before joining the PLE fence, eliminating the ~247 us idle stall!
       %sb_off = index.constant 96 : offset
       %sb_orig = index.add %provider_origin, %sb_off : offset
-      %sb_v = buffer.view %control_state[%sb_orig] : buffer -> view<11xi32>
-      %vl4_h = view.load %sb_v[0] : view<11xi32> -> i32
-      %vm16_h = view.load %sb_v[4] : view<11xi32> -> i32
-      %vl4_pre = view.load %sb_v[5] : view<11xi32> -> i32
-      %vm16_pre = view.load %sb_v[6] : view<11xi32> -> i32
-      %vl8_h = view.load %sb_v[7] : view<11xi32> -> i32
-      %vl8_pre = view.load %sb_v[8] : view<11xi32> -> i32
-      %vm32_h = view.load %sb_v[9] : view<11xi32> -> i32
-      %vm32_pre = view.load %sb_v[10] : view<11xi32> -> i32
+      %sb_v = buffer.view %control_state[%sb_orig] : buffer -> view<12xi32>
+      %vl4_h = view.load %sb_v[0] : view<12xi32> -> i32
+      %vm16_h = view.load %sb_v[4] : view<12xi32> -> i32
+      %vl4_pre = view.load %sb_v[5] : view<12xi32> -> i32
+      %vm16_pre = view.load %sb_v[6] : view<12xi32> -> i32
+      %vl8_h = view.load %sb_v[7] : view<12xi32> -> i32
+      %vl8_pre = view.load %sb_v[8] : view<12xi32> -> i32
+      %vm32_h = view.load %sb_v[9] : view<12xi32> -> i32
+      %vm32_pre = view.load %sb_v[10] : view<12xi32> -> i32
       %is_vl4 = scalar.cmpi eq, %verify_stage, %vl4_h : i32
       %is_vl8 = scalar.cmpi eq, %verify_stage, %vl8_h : i32
       %is_vm16 = scalar.cmpi eq, %verify_stage, %vm16_h : i32

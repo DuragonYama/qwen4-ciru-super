@@ -87,7 +87,8 @@ func.def @flash_next_ple_prepare(%tokens: i64, %spans: i64, %context: i64, %pool
   view.store %request_ordinal, %provider[5] : i32, view<8xi32>
   view.store %c0_i32, %provider[6] : i32, view<8xi32>
   view.store %single_prefix, %provider[7] : i32, view<8xi32>
-  // Lone-prompt wide layer-0 prefix (spans=1, wide_stage=1) stored at provider byte 92.
+  // Lone-prompt wide layer-0 prefix (spans=1, wide_stage=1) stored at provider byte 92
+  // (ordinary) and byte 148 (mixed vision when images enabled).
   scf.if %wide_enabled {
     %c1_i32 = scalar.constant 1 : i32
     %c1_i64 = scalar.constant 1 : i64
@@ -99,6 +100,14 @@ func.def @flash_next_ple_prepare(%tokens: i64, %spans: i64, %context: i64, %pool
     %wp_origin = index.add %provider_origin, %wp_offset : offset
     %wp_words = buffer.view %state[%wp_origin] : buffer -> view<1xi32>
     view.store %wp, %wp_words[0] : i32, view<1xi32>
+    scf.if %images {
+      %mwp = func.call @declare_stage(%prefix_root, %tokens, %c1_i64, %context, %pool, %model_source, %c0_i32, %c0_i32, %c1_i32, %c0_i64, %packet_capacity, %c1_i64) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      func.call @config_i64(%mwp, %ws_key, %c1_i64) : (i32, buffer, i64)
+      %mwp_offset = index.constant 148 : offset
+      %mwp_origin = index.add %provider_origin, %mwp_offset : offset
+      %mwp_words = buffer.view %state[%mwp_origin] : buffer -> view<1xi32>
+      view.store %mwp, %mwp_words[0] : i32, view<1xi32>
+    }
   }
   func.return
 }

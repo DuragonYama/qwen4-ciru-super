@@ -147,6 +147,7 @@ kernel.def target(@hc_s4_wave32) @hc_up_s4_16f_100(%active_rows: index) {
     %gate = vector.divf<arcp> %one_v, %den : vector<8xf32>
     %nl_v = buffer.view %nl_buf[%o0] : buffer -> view<4x16x16xbf16>
     vector.store %nv8, %nl_v[%stream, %n_tok, %n_fo] : vector<8xbf16>, view<4x16x16xbf16>
+    kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
     %xvec = scf.for %i = [%c0 to %c8 step %c1](%xv = %z8f : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
       %r_in = index.madd %i, %c2, %half : index
       %xb = view.load %nl_v[%stream, %r_in, %lid] : view<4x16x16xbf16> -> bf16
@@ -327,6 +328,7 @@ kernel.def target(@hc_s4_wave32) @hc_up_s4_32f(%active_rows: index) {
     %exp0 = vector.expf<afn> %neg0 : vector<8xf32>
     %den0 = vector.addf %one_v, %exp0 : vector<8xf32>
     %gate0 = vector.divf<arcp> %one_v, %den0 : vector<8xf32>
+    kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
     %xvec0 = scf.for %i = [%c0 to %c8 step %c1](%xv = %z8f : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
       %r_in = index.madd %i, %c2, %half : index
       %xb = view.load %nl_v[%stream, %r_in, %lid] : view<4x32x16xbf16> -> bf16
@@ -346,6 +348,7 @@ kernel.def target(@hc_s4_wave32) @hc_up_s4_32f(%active_rows: index) {
       %exp1 = vector.expf<afn> %neg1 : vector<8xf32>
       %den1 = vector.addf %one_v, %exp1 : vector<8xf32>
       %gate1 = vector.divf<arcp> %one_v, %den1 : vector<8xf32>
+      kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
       %xvec1 = scf.for %i = [%c0 to %c8 step %c1](%xv = %z8f : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
         %r_in0 = index.madd %i, %c2, %half : index
         %r_in1 = index.add %r_in0, %c16 : index

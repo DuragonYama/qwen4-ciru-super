@@ -49,7 +49,7 @@ kernel.decl @dflash_swiglu_q8(%live_rows: index, %outputs: index) launch(%capaci
 
 kernel.decl @dflash_qk_prep(%max_rows: index, %heads_grid: index) launch(%capacity: index, %heads: index, %epoch: buffer, %info: buffer, %in: buffer, %norm: buffer, %out: buffer)
 
-kernel.decl @dflash_attn_lds_split(%live_halves: index) launch(%layer: index, %block_epoch: buffer, %span_meta: buffer, %q: buffer, %bk: buffer, %bv: buffer, %carry: buffer, %pacc: buffer, %pml: buffer)
+kernel.decl @dflash_attn_lds_split(%live_halves: index, %num_splits_grid: index) launch(%layer: index, %block_epoch: buffer, %span_meta: buffer, %q: buffer, %bk: buffer, %bv: buffer, %carry: buffer, %pacc: buffer, %pml: buffer)
 
 kernel.decl @dflash_attn_lds_combine(%live_tokens: index) launch(%block_epoch: buffer, %pacc: buffer, %pml: buffer, %out: buffer)
 
@@ -163,6 +163,13 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
   %live_masked_v = index.cast %live_masked_i32 : i32 to index
   %live_masked = index.assume %live_masked_v [range(%live_masked_v, 0, %max_masked)] : index
   %live_halves = index.div %live_blocks, %c8 : index
+  %c4_sp = index.constant 4 : index
+  %lh_gt2 = index.cmp ugt, %live_halves, %c2 : index
+  %lh_gt4 = index.cmp ugt, %live_halves, %c4_sp : index
+  %lh_gt8 = index.cmp ugt, %live_halves, %c8 : index
+  %sp_a = scf.select %lh_gt2, %c8, %c16 : index
+  %sp_b = scf.select %lh_gt4, %c4_sp, %sp_a : index
+  %attn_splits = scf.select %lh_gt8, %c2, %sp_b : index
   %c0_i32_p = scalar.constant 0 : i32
   %use_full_head = scalar.cmpi ne, %any_full_i32, %c0_i32_p : i32
   %short_head_rows = scf.select %use_full_head, %c0, %live_masked : index
@@ -243,7 +250,7 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
       kernel.launch @dflash_qk_prep[%live_blocks, %c16](%max_blocks, %c16, %block_epoch, %block_info, %q_bf, %w_qn, %q_f32) : [index, index](index, index, buffer, buffer, buffer, view<128xf32>, buffer)
       kernel.launch @dflash_qk_prep[%live_blocks, %c2](%max_blocks, %c2, %block_epoch, %block_info, %k_bf, %w_kn, %k_f32) : [index, index](index, index, buffer, buffer, buffer, view<128xf32>, buffer)
     }
-    kernel.launch @dflash_attn_lds_split[%live_halves](%layer, %block_epoch, %span_meta, %q_f32, %k_f32, %v_bf, %carry, %pacc, %pml) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_attn_lds_split[%live_halves, %attn_splits](%layer, %block_epoch, %span_meta, %q_f32, %k_f32, %v_bf, %carry, %pacc, %pml) : [index, index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     kernel.launch @dflash_attn_lds_combine[%live_blocks](%block_epoch, %pacc, %pml, %attn_out) : [index](buffer, buffer, buffer, buffer)
     command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_q, %d_hid](%block_epoch, %attn_out, %w_o, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x64x34xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_acb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
