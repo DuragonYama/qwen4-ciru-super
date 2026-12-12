@@ -153,10 +153,12 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
       %dp_q = config.get @flash_next.dot_packet : index
       %c2_q = index.constant 2 : index
       %c3_q = index.constant 3 : index
+      %c4_q = index.constant 4 : index
       %c5_q = index.constant 5 : index
       %c6_q = index.constant 6 : index
       %is_dp2_q = index.cmp eq, %dp_q, %c2_q : index
       %is_dp3_q = index.cmp eq, %dp_q, %c3_q : index
+      %is_dp4_q = index.cmp eq, %dp_q, %c4_q : index
       %is_dp5_q = index.cmp eq, %dp_q, %c5_q : index
       %is_dp6_q = index.cmp eq, %dp_q, %c6_q : index
       scf.if %is_dp2_q {
@@ -208,23 +210,51 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
               }
             }
           } else {
-          scf.if %k_ge1024 {
-            %k_ge2k_kv = index.cmp uge, %inputs, %c2048 : index
-            %n_le512_kv = index.cmp ule, %outputs, %c512 : index
-            %use_kv_sk8 = scalar.andi %k_ge2k_kv, %n_le512_kv : i1
-            scf.if %use_kv_sk8 {
-              kernel.launch @q8_dec_kv512_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
-            } else {
-              %is_wide_le5 = index.cmp ugt, %outputs, %c2048 : index
-              scf.if %is_wide_le5 {
-                kernel.launch @q8_dec_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+            scf.if %is_dp4_q {
+              // verify_m16 (dp==4, M=0..16): live-M concurrent dispatch (<=8 -> g4_le8 [uniform 1-tile for <=4], 9..16 -> m16_nodup; 0 serial barriers!)
+              %c8_q4 = index.constant 8 : index
+              %is_le8_4 = index.cmp ule, %dot_count, %c8_q4 : index
+              %r_le8_4 = scf.select %is_le8_4, %dot_count, %c0 : index
+              %r_gt8_4 = scf.select %is_le8_4, %c0, %dot_count : index
+              %n_le512_4 = index.cmp ule, %outputs, %c512 : index
+              scf.if %n_le512_4 {
+                command.concurrent {
+                  kernel.launch @q8_dec_g4_le8_2w[%r_le8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                  kernel.launch @q8_dec_m16_nodup_1w[%r_gt8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                }
               } else {
-                kernel.launch @q8_dec_sk8_le5_4w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                %n_gt2k_4 = index.cmp ugt, %outputs, %c2048 : index
+                scf.if %n_gt2k_4 {
+                  command.concurrent {
+                    kernel.launch @q8_dec_g4_le8_8w[%r_le8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                    kernel.launch @q8_dec_m16_nodup_4w[%r_gt8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                  }
+                } else {
+                  command.concurrent {
+                    kernel.launch @q8_dec_g4_le8_4w[%r_le8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                    kernel.launch @q8_dec_m16_nodup_2w[%r_gt8_4, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                  }
+                }
+              }
+            } else {
+              scf.if %k_ge1024 {
+                %k_ge2k_kv = index.cmp uge, %inputs, %c2048 : index
+                %n_le512_kv = index.cmp ule, %outputs, %c512 : index
+                %use_kv_sk8 = scalar.andi %k_ge2k_kv, %n_le512_kv : i1
+                scf.if %use_kv_sk8 {
+                  kernel.launch @q8_dec_kv512_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                } else {
+                  %is_wide_le5 = index.cmp ugt, %outputs, %c2048 : index
+                  scf.if %is_wide_le5 {
+                    kernel.launch @q8_dec_sk8_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                  } else {
+                    kernel.launch @q8_dec_sk8_le5_4w[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+                  }
+                }
+              } else {
+                kernel.launch @q8_dec_k512_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
               }
             }
-          } else {
-            kernel.launch @q8_dec_k512_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
-          }
           }
           }
         }
@@ -235,16 +265,20 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
     %dp_sm = config.get @flash_next.dot_packet : index
     %c2_dp = index.constant 2 : index
     %c3_dp = index.constant 3 : index
+    %c4_dp = index.constant 4 : index
     %c5_dp = index.constant 5 : index
     %c6_dp = index.constant 6 : index
     %dp_is2 = index.cmp eq, %dp_sm, %c2_dp : index
     %dp_is3 = index.cmp eq, %dp_sm, %c3_dp : index
+    %dp_is4 = index.cmp eq, %dp_sm, %c4_dp : index
     %dp_is5 = index.cmp eq, %dp_sm, %c5_dp : index
     %dp_is6 = index.cmp eq, %dp_sm, %c6_dp : index
+    %dp4_handled = scalar.andi %use_split, %dp_is4 : i1
     %dp6_handled = scalar.andi %use_split, %dp_is6 : i1
     %dp_le4_0 = scalar.ori %dp_is2, %dp_is3 : i1
     %dp_le4_1 = scalar.ori %dp_le4_0, %dp_is5 : i1
-    %dp_le4 = scalar.ori %dp_le4_1, %dp6_handled : i1
+    %dp_le4_2 = scalar.ori %dp_le4_1, %dp4_handled : i1
+    %dp_le4 = scalar.ori %dp_le4_2, %dp6_handled : i1
     %not_dp_le4 = scalar.xori %dp_le4, %true_v : i1
     %cap_gt5 = index.cmp ugt, %cap, %c4 : index
     %need_fb = scalar.andi %cap_gt5, %not_dp_le4 : i1

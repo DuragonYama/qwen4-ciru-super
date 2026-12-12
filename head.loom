@@ -930,6 +930,7 @@ kernel.decl @head_q8_0_wmma_m32(%live_rows: index) launch(%expanded: i1, %x_rows
 
 kernel.decl @g4_h256_q8_pack_cap(%active_rows: index) launch(%row_cap: index, %span_arg: buffer, %in_arg: buffer, %q8_arg: buffer, %sc_arg: buffer)
 kernel.decl @g4_head_dec(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_head_m16(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_head_m32(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 
 command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %expanded: i1) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %residual: buffer, %logits: buffer) {
@@ -966,11 +967,24 @@ command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %ex
     %head_g4 = command.parameter %vocabulary_parameters, "output.weight" : view<263219200xi8>
     kernel.launch @g4_h256_q8_pack_cap[%live_rows](%rows, %epoch, %hidden, %hq_h, %hsc_h) : [index](index, buffer, buffer, buffer, buffer)
     %is_le4_h = index.cmp ule, %live_rows, %c4_h : index
+    %gt4_h = index.cmp ugt, %live_rows, %c4_h : index
+    %is_le16_h = index.cmp ule, %live_rows, %c16_h : index
+    %is_5_16_h = scalar.andi %gt4_h, %is_le16_h : i1
+    %gt16_h = index.cmp ugt, %live_rows, %c16_h : index
     %dec_h_rows = scf.select %is_le4_h, %live_rows, %c0_h : index
-    %m32_h_rows = scf.select %is_le4_h, %c0_h, %live_rows : index
-    command.concurrent {
-      kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
-      kernel.launch @g4_head_m32[%m32_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+    %m16_h_rows = scf.select %is_5_16_h, %live_rows, %c0_h : index
+    %m32_h_rows = scf.select %gt16_h, %live_rows, %c0_h : index
+    scf.if %need_m32_pad {
+      command.concurrent {
+        kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        kernel.launch @g4_head_m32[%m32_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+      }
+    } else {
+      command.concurrent {
+        kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+      }
     }
   }
   command.return

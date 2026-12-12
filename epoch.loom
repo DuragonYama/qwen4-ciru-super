@@ -235,12 +235,14 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
   %rcnt_bytes = index.constant 16 : offset
   %route_cnt = buffer.alloca<global> align(256) %rcnt_bytes : buffer
   %dp_ep = config.get @flash_next.dot_packet : index
-  %c2_ep = index.constant 2 : index %c3_ep = index.constant 3 : index %c5_ep = index.constant 5 : index
+  %c2_ep = index.constant 2 : index %c3_ep = index.constant 3 : index %c4_ep = index.constant 4 : index %c5_ep = index.constant 5 : index
   %ep_dp2 = index.cmp eq, %dp_ep, %c2_ep : index
   %ep_dp3 = index.cmp eq, %dp_ep, %c3_ep : index
+  %ep_dp4 = index.cmp eq, %dp_ep, %c4_ep : index
   %ep_dp5 = index.cmp eq, %dp_ep, %c5_ep : index
   %is_dec_ep0 = scalar.ori %ep_dp2, %ep_dp3 : i1
-  %is_dec_ep = scalar.ori %is_dec_ep0, %ep_dp5 : i1
+  %is_dec_ep1 = scalar.ori %ep_dp4, %ep_dp5 : i1
+  %is_dec_ep = scalar.ori %is_dec_ep0, %is_dec_ep1 : i1
   kernel.launch @q4_route_zero_counter[%is_dec_ep](%route_cnt) : [i1](buffer)
   %final, %final_mixed, %final_injection = scf.for %layer = [%begin_layer to %end_layer step %c1](%current = %initial_residual : buffer, %current_mixed = %initial_mixed : buffer, %current_injection = %initial_injection : buffer) -> (buffer, buffer, buffer) unroll {
     %at_ple = index.cmp eq, %layer, %c1 : index
