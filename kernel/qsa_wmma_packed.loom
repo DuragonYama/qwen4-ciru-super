@@ -47,14 +47,20 @@ func.def inline @qsa_wp_phys_complete(%slot: index, %sparse: i1, %tok: index, %t
 }
 
 func.def inline @qsa_wp_resolve_slot(%slot: index, %selected_blocks: index, %total_blocks: index, %complete: index, %tail: index, %sparse: i1, %tok: index, %tokens: index, %selected: buffer, %rows: buffer, %row: index, %fallback_phys: i32) -> (i32, i32) {
+  %c0 = index.constant 0 : index
   %c4 = index.constant 4 : index
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
   %c15_i32 = scalar.constant 15 : i32
   %origin = index.constant 0 : offset
   %valid = index.cmp ult, %slot, %total_blocks : index
-  %phys, %mask = scf.if %valid -> (i32, i32) {
-    %is_complete = index.cmp ult, %slot, %selected_blocks : index
+  %is_complete = index.cmp ult, %slot, %selected_blocks : index
+  %has_tail = index.cmp ugt, %tail, %c0 : index
+  %at_tail_slot = index.cmp eq, %slot, %selected_blocks : index
+  %tail_active = scalar.andi %has_tail, %at_tail_slot : i1
+  %has_slot = scalar.ori %is_complete, %tail_active : i1
+  %do_resolve = scalar.andi %valid, %has_slot : i1
+  %phys, %mask = scf.if %do_resolve -> (i32, i32) {
     %lblk, %m = scf.if %is_complete -> (index, i32) {
       %b = scf.if %sparse -> (index) {
         %ids = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
@@ -183,6 +189,126 @@ func.def inline @qsa_wp_softmax_full_f16(%s: vector<8xf32>, %cm: f32, %cl: f32) 
   %v5 = vector.insert %r5 into %v4[5] : i32, vector<8xi32>
   %v6 = vector.insert %r6 into %v5[6] : i32, vector<8xi32>
   %v7 = vector.insert %r7 into %v6[7] : i32, vector<8xi32>
+  %out = vector.bitcast %v7 : vector<8xi32> to vector<16xf16>
+  func.return %nm, %nl, %al, %out : f32, f32, f32, vector<16xf16>
+}
+
+func.def inline @qsa_wp_softmax_blk4_f16(%s: vector<8xf32>, %hit4: i32, %cm: f32, %cl: f32) -> (f32, f32, f32, vector<16xf16>) {
+  %scale = scalar.constant 0.0625 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c0_32 = scalar.constant 0 : i32
+  %c16_32 = scalar.constant 16 : i32
+  %c32_32 = scalar.constant 32 : i32
+  %mask_lo = scalar.constant 65535 : i32
+  %bm0 = scalar.constant 255 : i32
+  %bm1 = scalar.constant 65280 : i32
+  %bm2 = scalar.constant 16711680 : i32
+  %bm3 = scalar.constant -16777216 : i32
+  %a0 = scalar.andi %hit4, %bm0 : i32 %ok0 = scalar.cmpi ne, %a0, %c0_32 : i32
+  %a1 = scalar.andi %hit4, %bm1 : i32 %ok1 = scalar.cmpi ne, %a1, %c0_32 : i32
+  %a2 = scalar.andi %hit4, %bm2 : i32 %ok2 = scalar.cmpi ne, %a2, %c0_32 : i32
+  %a3 = scalar.andi %hit4, %bm3 : i32 %ok3 = scalar.cmpi ne, %a3, %c0_32 : i32
+  %r0 = vector.extract %s[0] : vector<8xf32> -> f32
+  %r1 = vector.extract %s[1] : vector<8xf32> -> f32
+  %r2 = vector.extract %s[2] : vector<8xf32> -> f32
+  %r3 = vector.extract %s[3] : vector<8xf32> -> f32
+  %r4 = vector.extract %s[4] : vector<8xf32> -> f32
+  %r5 = vector.extract %s[5] : vector<8xf32> -> f32
+  %r6 = vector.extract %s[6] : vector<8xf32> -> f32
+  %r7 = vector.extract %s[7] : vector<8xf32> -> f32
+  %s0 = scf.select %ok0, %r0, %neg_inf : f32
+  %s1 = scf.select %ok0, %r1, %neg_inf : f32
+  %s2 = scf.select %ok1, %r2, %neg_inf : f32
+  %s3 = scf.select %ok1, %r3, %neg_inf : f32
+  %s4 = scf.select %ok2, %r4, %neg_inf : f32
+  %s5 = scf.select %ok2, %r5, %neg_inf : f32
+  %s6 = scf.select %ok3, %r6, %neg_inf : f32
+  %s7 = scf.select %ok3, %r7, %neg_inf : f32
+  %m01 = scalar.maxnumf %s0, %s1 : f32
+  %m23 = scalar.maxnumf %s2, %s3 : f32
+  %m45 = scalar.maxnumf %s4, %s5 : f32
+  %m67 = scalar.maxnumf %s6, %s7 : f32
+  %m03 = scalar.maxnumf %m01, %m23 : f32
+  %m47 = scalar.maxnumf %m45, %m67 : f32
+  %m_loc = scalar.maxnumf %m03, %m47 : f32
+  %m_peer, %u0 = kernel.subgroup.shuffle<xor> %m_loc, %c16_32, %c32_32 : f32, i32, i32
+  %m_blk = scalar.maxnumf %m_loc, %m_peer : f32
+  %nm = scalar.maxnumf %cm, %m_blk : f32
+  %ms0 = vector.splat %s0 : vector<8xf32>
+  %ms1 = vector.insert %s1 into %ms0[1] : f32, vector<8xf32>
+  %ms2 = vector.insert %s2 into %ms1[2] : f32, vector<8xf32>
+  %ms3 = vector.insert %s3 into %ms2[3] : f32, vector<8xf32>
+  %ms4 = vector.insert %s4 into %ms3[4] : f32, vector<8xf32>
+  %ms5 = vector.insert %s5 into %ms4[5] : f32, vector<8xf32>
+  %ms6 = vector.insert %s6 into %ms5[6] : f32, vector<8xf32>
+  %ms7 = vector.insert %s7 into %ms6[7] : f32, vector<8xf32>
+  %nm_v = vector.splat %nm : vector<8xf32>
+  %sc_v = vector.splat %scale : vector<8xf32>
+  %diff = vector.subf %ms7, %nm_v : vector<8xf32>
+  %scaled = vector.mulf %diff, %sc_v : vector<8xf32>
+  %ep = vector.expf<afn> %scaled : vector<8xf32>
+  %e0 = vector.extract %ep[0] : vector<8xf32> -> f32
+  %e1 = vector.extract %ep[1] : vector<8xf32> -> f32
+  %e2 = vector.extract %ep[2] : vector<8xf32> -> f32
+  %e3 = vector.extract %ep[3] : vector<8xf32> -> f32
+  %e4 = vector.extract %ep[4] : vector<8xf32> -> f32
+  %e5 = vector.extract %ep[5] : vector<8xf32> -> f32
+  %e6 = vector.extract %ep[6] : vector<8xf32> -> f32
+  %e7 = vector.extract %ep[7] : vector<8xf32> -> f32
+  %p0 = scf.select %ok0, %e0, %c0_f32 : f32
+  %p1 = scf.select %ok0, %e1, %c0_f32 : f32
+  %p2 = scf.select %ok1, %e2, %c0_f32 : f32
+  %p3 = scf.select %ok1, %e3, %c0_f32 : f32
+  %p4 = scf.select %ok2, %e4, %c0_f32 : f32
+  %p5 = scf.select %ok2, %e5, %c0_f32 : f32
+  %p6 = scf.select %ok3, %e6, %c0_f32 : f32
+  %p7 = scf.select %ok3, %e7, %c0_f32 : f32
+  %r01 = scalar.addf %p0, %p1 : f32
+  %r23 = scalar.addf %p2, %p3 : f32
+  %r45 = scalar.addf %p4, %p5 : f32
+  %r67 = scalar.addf %p6, %p7 : f32
+  %r03 = scalar.addf %r01, %r23 : f32
+  %r47 = scalar.addf %r45, %r67 : f32
+  %s_loc = scalar.addf %r03, %r47 : f32
+  %s_peer, %u1 = kernel.subgroup.shuffle<xor> %s_loc, %c16_32, %c32_32 : f32, i32, i32
+  %s_blk = scalar.addf %s_loc, %s_peer : f32
+  %md = scalar.subf %cm, %nm : f32
+  %ms = scalar.mulf %md, %scale : f32
+  %al = scalar.expf<afn> %ms : f32
+  %sl = scalar.mulf %cl, %al : f32
+  %nl = scalar.addf %sl, %s_blk : f32
+  %pf = vector.fptrunc %ep : vector<8xf32> to vector<8xf16>
+  %p_i32 = vector.bitcast %pf : vector<8xf16> to vector<4xi32>
+  %ew0 = vector.extract %p_i32[0] : vector<4xi32> -> i32
+  %ew1 = vector.extract %p_i32[1] : vector<4xi32> -> i32
+  %ew2 = vector.extract %p_i32[2] : vector<4xi32> -> i32
+  %ew3 = vector.extract %p_i32[3] : vector<4xi32> -> i32
+  %w0 = scf.select %ok0, %ew0, %c0_32 : i32
+  %w1 = scf.select %ok1, %ew1, %c0_32 : i32
+  %w2 = scf.select %ok2, %ew2, %c0_32 : i32
+  %w3 = scf.select %ok3, %ew3, %c0_32 : i32
+  %o0, %_s0 = kernel.subgroup.shuffle<xor> %w0, %c16_32, %c32_32 : i32, i32, i32
+  %o1, %_s1 = kernel.subgroup.shuffle<xor> %w1, %c16_32, %c32_32 : i32, i32, i32
+  %o2, %_s2 = kernel.subgroup.shuffle<xor> %w2, %c16_32, %c32_32 : i32, i32, i32
+  %o3, %_s3 = kernel.subgroup.shuffle<xor> %w3, %c16_32, %c32_32 : i32, i32, i32
+  %z8 = vector.splati 0 : vector<8xi32>
+  %w0_lo = scalar.andi %w0, %mask_lo : i32 %o0_lo = scalar.shli %o0, %c16_32 : i32 %k0 = scalar.ori %w0_lo, %o0_lo : i32
+  %w0_hi = scalar.shrui %w0, %c16_32 : i32 %o0_h2 = scalar.shrui %o0, %c16_32 : i32 %o0_hs = scalar.shli %o0_h2, %c16_32 : i32 %k1 = scalar.ori %w0_hi, %o0_hs : i32
+  %w1_lo = scalar.andi %w1, %mask_lo : i32 %o1_lo = scalar.shli %o1, %c16_32 : i32 %k2 = scalar.ori %w1_lo, %o1_lo : i32
+  %w1_hi = scalar.shrui %w1, %c16_32 : i32 %o1_h2 = scalar.shrui %o1, %c16_32 : i32 %o1_hs = scalar.shli %o1_h2, %c16_32 : i32 %k3 = scalar.ori %w1_hi, %o1_hs : i32
+  %w2_lo = scalar.andi %w2, %mask_lo : i32 %o2_lo = scalar.shli %o2, %c16_32 : i32 %k4 = scalar.ori %w2_lo, %o2_lo : i32
+  %w2_hi = scalar.shrui %w2, %c16_32 : i32 %o2_h2 = scalar.shrui %o2, %c16_32 : i32 %o2_hs = scalar.shli %o2_h2, %c16_32 : i32 %k5 = scalar.ori %w2_hi, %o2_hs : i32
+  %w3_lo = scalar.andi %w3, %mask_lo : i32 %o3_lo = scalar.shli %o3, %c16_32 : i32 %k6 = scalar.ori %w3_lo, %o3_lo : i32
+  %w3_hi = scalar.shrui %w3, %c16_32 : i32 %o3_h2 = scalar.shrui %o3, %c16_32 : i32 %o3_hs = scalar.shli %o3_h2, %c16_32 : i32 %k7 = scalar.ori %w3_hi, %o3_hs : i32
+  %v0 = vector.insert %k0 into %z8[0] : i32, vector<8xi32>
+  %v1 = vector.insert %k1 into %v0[1] : i32, vector<8xi32>
+  %v2 = vector.insert %k2 into %v1[2] : i32, vector<8xi32>
+  %v3 = vector.insert %k3 into %v2[3] : i32, vector<8xi32>
+  %v4 = vector.insert %k4 into %v3[4] : i32, vector<8xi32>
+  %v5 = vector.insert %k5 into %v4[5] : i32, vector<8xi32>
+  %v6 = vector.insert %k6 into %v5[6] : i32, vector<8xi32>
+  %v7 = vector.insert %k7 into %v6[7] : i32, vector<8xi32>
   %out = vector.bitcast %v7 : vector<8xi32> to vector<16xf16>
   func.return %nm, %nl, %al, %out : f32, f32, f32, vector<16xf16>
 }
@@ -1297,6 +1423,7 @@ kernel.def target(@qsa_wp_wave32) @qsa_wmma_packed_prefill(%query_count: index) 
       %m23_src = buffer.view %shared[%o_m23s] : buffer -> view<1024xi8>
       %tblk_lds = buffer.view %shared[%origin] : buffer -> view<2048xi32>
       %umsk_lds = buffer.view %shared[%o_umsk] : buffer -> view<2048xi8>
+      %umsk_i32 = buffer.view %shared[%o_umsk] : buffer -> view<512xi32>
       %tsrc_lds = buffer.view %shared[%o_tsrc] : buffer -> view<2048xi8>
       %ids_v = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
       %tb_base = index.mul %tid_w, %c2 : index
@@ -1318,70 +1445,8 @@ kernel.def target(@qsa_wp_wave32) @qsa_wmma_packed_prefill(%query_count: index) 
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %u_len_raw = func.call @qsa_mp_1024_dedup4(%m01_blk, %m01_src, %m23_blk, %m23_src, %tblk_lds, %tsrc_lds, %pblk_lds, %umsk_lds, %tid_w) : (view<1024xi32>, view<1024xi8>, view<1024xi32>, view<1024xi8>, view<2048xi32>, view<2048xi8>, view<2048xi32>, view<2048xi8>, index) -> (index)
 
-      // Vote-ranked cap to fixed 640 blocks (popcount 4 -> 3 -> 2 -> 1 priority)!
-      %vcap = index.constant 640 : index
-      %vcap32 = scalar.constant 640 : i32
-      %need_cap = index.cmp ugt, %u_len_raw, %vcap : index
-      %u_len = scf.if %need_cap -> (index) {
-        // Copy u_lblk -> tblk_lds (0..8192) and u_mask -> tsrc_lds (20736..22784)
-        scf.for %ci = [%tid_w to %u_len_raw step %c256] {
-          %ci_ok = index.assume %ci [range(%ci, 0, 2047)] : index
-          %lb = view.load %pblk_lds[%ci_ok] : view<2048xi32> -> i32
-          %mk = view.load %umsk_lds[%ci_ok] : view<2048xi8> -> i8
-          view.store %lb, %tblk_lds[%ci_ok] : i32, view<2048xi32>
-          view.store %mk, %tsrc_lds[%ci_ok] : i8, view<2048xi8>
-        }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        %c0_32v = scalar.constant 0 : i32
-        %c1_32v = scalar.constant 1 : i32
-        %c2_32v = scalar.constant 2 : i32
-        %c3_32v = scalar.constant 3 : i32
-        %c4_32v = scalar.constant 4 : i32
-        // Iterate tier = 0..3 corresponding to target_votes = 4, 3, 2, 1
-        %_written = scf.for %tier = [%c0 to %c4 step %c1](%wr = %c0_32v : i32) -> (i32) {
-          %t32 = index.cast %tier : index to i32
-          %target_v = scalar.subi %c4_32v, %t32 : i32
-          %wr_next = scf.for %blk0 = [%c0 to %u_len_raw step %c256](%cur = %wr : i32) -> (i32) {
-            %idx = index.add %blk0, %tid_w : index
-            %in_u = index.cmp ult, %idx, %u_len_raw : index
-            %hit = scf.if %in_u -> (i1) {
-              %idx_ok = index.assume %idx [range(%idx, 0, 2047)] : index
-              %mk8 = view.load %tsrc_lds[%idx_ok] : view<2048xi8> -> i8
-              %mk = scalar.extui %mk8 : i8 to i32
-              // popcount of 4-bit mask
-              %b0 = scalar.andi %mk, %c1_32v : i32
-              %s1 = scalar.shrui %mk, %c1_32v : i32 %b1 = scalar.andi %s1, %c1_32v : i32
-              %s2 = scalar.shrui %mk, %c2_32v : i32 %b2 = scalar.andi %s2, %c1_32v : i32
-              %s3 = scalar.shrui %mk, %c3_32v : i32 %b3 = scalar.andi %s3, %c1_32v : i32
-              %p01 = scalar.addi %b0, %b1 : i32 %p23 = scalar.addi %b2, %b3 : i32
-              %pop = scalar.addi %p01, %p23 : i32
-              %eqv = scalar.cmpi eq, %pop, %target_v : i32
-              scf.yield %eqv : i1
-            } else { %fa = scalar.constant false : i1 scf.yield %fa : i1 }
-            %hi = scalar.extui %hit : i1 to i32
-            %pre = kernel.workgroup.scan<addi> %hi {direction = forward, mode = exclusive} : i32
-            %tot = kernel.workgroup.reduce<addi> %hi : i32
-            %dst = scalar.addi %cur, %pre : i32
-            %fits = scalar.cmpi ult, %dst, %vcap32 : i32
-            %do_st = scalar.andi %hit, %fits : i1
-            scf.if %do_st {
-              %idx_ok = index.assume %idx [range(%idx, 0, 2047)] : index
-              %lb = view.load %tblk_lds[%idx_ok] : view<2048xi32> -> i32
-              %dst_v = index.cast %dst : i32 to index
-              %dst_ok = index.assume %dst_v [range(%dst_v, 0, 639)] : index
-              view.store %lb, %pblk_lds[%dst_ok] : i32, view<2048xi32>
-            }
-            %ncur = scalar.addi %cur, %tot : i32
-            %ncur_c = scalar.minui %ncur, %vcap32 : i32
-            scf.yield %ncur_c : i32
-          }
-          scf.yield %wr_next : i32
-        }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        scf.yield %vcap : index
-      } else {
-        scf.yield %u_len_raw : index
-      }
+      // Full exact union (<=2048 blocks, no 640 cap)
+      %u_len = index.assume %u_len_raw [range(%u_len_raw, 512, 2048)] : index
 
       // Translate logical u_lblk[0..u_len-1] -> physical pblk in-place (stride 256)
       scf.for %ui = [%tid_w to %u_len step %c256] {
@@ -1429,6 +1494,10 @@ kernel.def target(@qsa_wp_wave32) @qsa_wmma_packed_prefill(%query_count: index) 
       %c1_v4 = vector.splatf 1.0 : vector<4xf32>
 
       // Single unified online-softmax V-hoisted loop over all 4-block chunks (lockstep across both wave-groups -> 4x K/V L0 reuse!)
+      %my_q32 = index.cast %my_q_in_4 : index to i32
+      %my_bit = scalar.shli %c1_32, %my_q32 : i32
+      %c0101_32 = scalar.constant 16843009 : i32
+      %my_bit4 = scalar.muli %my_bit, %c0101_32 : i32
       %u_rnd = index.add %u_len, %c3 : index
       %u_ch = index.div %u_rnd, %c4 : index
       %u_end = index.mul %u_ch, %c4 : index
@@ -1506,26 +1575,11 @@ kernel.def target(@qsa_wp_wave32) @qsa_wmma_packed_prefill(%query_count: index) 
           %pw3 = vector.load %sc_v[%c3, %lane, %c0] : view<4x32x8xf32> -> vector<8xf32>
           %sum3 = vector.addf %sum2, %pw3 : vector<8xf32>
 
-          %rem_u = index.sub %u_len, %chunk : index
-          %full4 = index.cmp uge, %rem_u, %c4 : index
-          %m1, %l1, %al, %pf16 = scf.if %full4 -> (f32, f32, f32, vector<16xf16>) {
-            %ma, %la, %aa, %pa = func.call @qsa_wp_softmax_full_f16(%sum3, %cm, %cl) : (vector<8xf32>, f32, f32) -> (f32, f32, f32, vector<16xf16>)
-            scf.yield %ma, %la, %aa, %pa : f32, f32, f32, vector<16xf16>
-          } else {
-            %c0_32 = scalar.constant 0 : i32
-            %c15_32 = scalar.constant 15 : i32
-            %v0 = index.cmp ugt, %rem_u, %c0 : index %mm0 = scf.select %v0, %c15_32, %c0_32 : i32
-            %v1 = index.cmp ugt, %rem_u, %c1 : index %mm1 = scf.select %v1, %c15_32, %c0_32 : i32
-            %v2 = index.cmp ugt, %rem_u, %c2 : index %mm2 = scf.select %v2, %c15_32, %c0_32 : i32
-            %v3 = index.cmp ugt, %rem_u, %c3 : index %mm3 = scf.select %v3, %c15_32, %c0_32 : i32
-            %mv0 = vector.splati 0 : vector<4xi32>
-            %mv1 = vector.insert %mm0 into %mv0[0] : i32, vector<4xi32>
-            %mv2 = vector.insert %mm1 into %mv1[1] : i32, vector<4xi32>
-            %mv3 = vector.insert %mm2 into %mv2[2] : i32, vector<4xi32>
-            %umasks = vector.insert %mm3 into %mv3[3] : i32, vector<4xi32>
-            %ma, %la, %aa, %pa = func.call @qsa_wp_softmax_masked_f16(%sum3, %umasks, %parity, %cm, %cl) : (vector<8xf32>, vector<4xi32>, index, f32, f32) -> (f32, f32, f32, vector<16xf16>)
-            scf.yield %ma, %la, %aa, %pa : f32, f32, f32, vector<16xf16>
-          }
+          %ch_u32 = index.div %ch_lds, %c4 : index
+          %ch_u_ok = index.assume %ch_u32 [range(%ch_u32, 0, 511)] : index
+          %mk_word = view.load %umsk_i32[%ch_u_ok] : view<512xi32> -> i32
+          %hit4 = scalar.andi %mk_word, %my_bit4 : i32
+          %m1, %l1, %al, %pf16 = func.call @qsa_wp_softmax_blk4_f16(%sum3, %hit4, %cm, %cl) : (vector<8xf32>, i32, f32, f32) -> (f32, f32, f32, vector<16xf16>)
 
           scf.if %is_p0 {
             vector.store %pf16, %hi_v[%r, %c0] : vector<16xf16>, view<16x16xf16>
@@ -1566,14 +1620,8 @@ kernel.def target(@qsa_wp_wave32) @qsa_wmma_packed_prefill(%query_count: index) 
       %pw_t = scalar.shli %c1_32, %my_tail32 : i32
       %my_tm_raw = scalar.subi %pw_t, %c1_32 : i32
       %c0_32t = scalar.constant 0 : i32
-      %ids_chk = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
-      %c511 = index.constant 511 : index
-      %last3 = view.load %ids_chk[%tok3_ok, %c511] : view<[%tokens]x512xi32> -> i32
-      %comp0_32 = index.cast %comp0 : index to i32
-      %dup_t3 = scalar.cmpi eq, %last3, %comp0_32 : i32
       %is_q3 = index.cmp eq, %my_q_in_4, %c3 : index
-      %skip_t3 = scalar.constant false : i1
-      %my_tm = scf.select %skip_t3, %c0_32t, %my_tm_raw : i32
+      %my_tm = scf.select %is_q3, %c0_32t, %my_tm_raw : i32
       %tmv0 = vector.splati 0 : vector<4xi32>
       %tmasks = vector.insert %my_tm into %tmv0[0] : i32, vector<4xi32>
 
