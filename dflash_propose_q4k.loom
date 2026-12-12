@@ -25,13 +25,13 @@ func.decl pure @flash_next_draft_mode_origin(%capacity: index) -> (offset)
 
 kernel.decl @qwen38_mtp_proposal_prepare() launch(%mixed_inputs: index, %target_capacity: index, %draft_capacity: index, %epoch: buffer, %target_tokens: buffer, %draft: buffer, %origins: buffer, %draft_tokens: buffer)
 
-kernel.decl @flash_next_lookup_parameters(%round_owners: index) launch(%round_value: index, %epoch: buffer, %draft: buffer, %origins: buffer, %target_tokens: buffer, %parameters: buffer)
-
-kernel.decl @flash_next_lookup_query(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer)
+kernel.decl @flash_next_lookup_prep_query(%round_owners: index) launch(%round_value: index, %epoch: buffer, %draft: buffer, %origins: buffer, %target_tokens: buffer, %maps: buffer, %history: buffer, %parameters: buffer, %query: buffer)
 
 kernel.decl @flash_next_lookup_scan(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer, %matches: buffer, %summaries: buffer)
 
 kernel.decl @flash_next_lookup_select(%round_owners: index) launch(%maps: buffer, %history: buffer, %parameters: buffer, %query: buffer, %matches: buffer, %summaries: buffer, %output: buffer)
+
+kernel.decl @flash_next_lookup_select_publish(%round: index) launch(%round_value: index, %epoch: buffer, %rows: buffer, %cache: buffer, %parameters: buffer, %query: buffer, %matches: buffer, %summaries: buffer, %selected: buffer, %draft: buffer, %origins: buffer, %ids: buffer, %plan: buffer, %target_tokens: buffer, %moves: buffer, %count_buffer: buffer)
 
 kernel.decl @flash_next_lookup_publish(%round: index) launch(%round_value: index, %epoch: buffer, %rows: buffer, %cache: buffer, %parameters: buffer, %selected: buffer, %draft: buffer, %origins: buffer, %ids: buffer, %plan: buffer, %target_tokens: buffer, %moves: buffer, %count_buffer: buffer)
 
@@ -47,7 +47,7 @@ kernel.decl @dflash_swiglu(%max_rows: index) launch(%capacity: index, %epoch: bu
 
 kernel.decl @dflash_linear_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %inputs: index, %outputs: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
-kernel.decl @dflash_swiglu_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
+kernel.decl @dflash_swiglu_wmma_q4k_m16(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
 kernel.decl @dflash_swiglu_wmma_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
 command.decl @dflash_project_q4k(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -132,11 +132,16 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %lookup_selected = buffer.alloca<global> align(16) %ls_bytes : buffer
   kernel.launch @qwen38_mtp_proposal_prepare(%mixed_inputs, %target_capacity, %max_spans, %epoch, %target_tokens, %draft, %origins, %ids) : (index, index, index, buffer, buffer, buffer, buffer, buffer)
   %init_owners = func.call readonly @flash_next_span_count(%draft) : (buffer) -> (index)
-  kernel.launch @flash_next_lookup_parameters[%init_owners](%c0, %epoch, %draft, %origins, %target_tokens, %lookup_params) : [index](index, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @flash_next_lookup_query[%init_owners](%rows, %cache, %lookup_params, %lookup_query) : [index](buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_lookup_prep_query[%init_owners](%c0, %epoch, %draft, %origins, %target_tokens, %rows, %cache, %lookup_params, %lookup_query) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @flash_next_lookup_scan[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @flash_next_lookup_select[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries, %lookup_selected) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @flash_next_lookup_publish[%c0](%c0, %epoch, %rows, %cache, %lookup_params, %lookup_selected, %draft, %origins, %ids, %lookup_plan, %target_tokens, %lookup_moves, %lookup_gate) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %c4_prop = index.constant 4 : index
+  %use_fused_sp = index.cmp ule, %max_spans, %c4_prop : index
+  scf.if %use_fused_sp {
+    kernel.launch @flash_next_lookup_select_publish[%c0](%c0, %epoch, %rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries, %lookup_selected, %draft, %origins, %ids, %lookup_plan, %target_tokens, %lookup_moves, %lookup_gate) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @flash_next_lookup_select[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries, %lookup_selected) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @flash_next_lookup_publish[%c0](%c0, %epoch, %rows, %cache, %lookup_params, %lookup_selected, %draft, %origins, %ids, %lookup_plan, %target_tokens, %lookup_moves, %lookup_gate) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   // 2. Pack burst-gated B=8 or B=16 inputs & plan shortlist/full draft LM head BEFORE single host sync
   %block_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
   %block_id_bytes = index.scale %max_blocks, %word_stride : index, offset -> offset
@@ -256,12 +261,17 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
     kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_fn, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
     command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_fcp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<512x8x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_fcb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
-    %use_sw_mat = index.cmp uge, %live_blocks, %c16 : index
-    %sw_dot_rows = scf.select %use_sw_mat, %c0, %live_blocks : index
-    %sw_mat_rows = scf.select %use_sw_mat, %live_blocks, %c0 : index
-    command.concurrent {
-      kernel.launch @dflash_swiglu_q4k[%sw_dot_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
-      kernel.launch @dflash_swiglu_wmma_q4k[%sw_mat_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
+    %can_sw_gt16 = index.cmp ugt, %max_blocks, %c16 : index
+    scf.if %can_sw_gt16 {
+      %use_sw_mat64 = index.cmp ugt, %live_blocks, %c16 : index
+      %sw_m16_rows = scf.select %use_sw_mat64, %c0, %live_blocks : index
+      %sw_m64_rows = scf.select %use_sw_mat64, %live_blocks, %c0 : index
+      command.concurrent {
+        kernel.launch @dflash_swiglu_wmma_q4k_m16[%sw_m16_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
+        kernel.launch @dflash_swiglu_wmma_q4k[%sw_m64_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
+      }
+    } else {
+      kernel.launch @dflash_swiglu_wmma_q4k_m16[%live_blocks, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
     }
     command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_ffn, %d_hid](%block_epoch, %ffn_mid, %w_fd, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x24x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)

@@ -127,7 +127,7 @@ config.def @flash_next.moe.top_k = 8 : %value: index where [range(%value, 1, 32)
 config.def @flash_next.moe.hidden_size = 2048 : %value: index where [range(%value, 256, 8192), multiple_of(%value, 256)]
 config.def @flash_next.moe.ffn_size = 512 : %value: index where [range(%value, 128, 4096), multiple_of(%value, 128)]
 
-config.def @flash_next.gdn_decode_rows = 32 : %value: index where [range(%value, 0, 64)]
+config.def @flash_next.gdn_decode_rows = 32 : %value: index where [range(%value, 0, 32)]
 
 config.def @flash_next.gdn_k_heads = 16 : %value: index where [range(%value, 1, 64)]
 

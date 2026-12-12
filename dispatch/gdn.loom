@@ -5,7 +5,7 @@ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 21
 config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
 config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
-config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 64)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 32)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 

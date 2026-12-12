@@ -11,7 +11,7 @@ config.decl @flash_next.verification_width : %value: index where [range(%value, 
 config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
 config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
-config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 64)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 32)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
 func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)

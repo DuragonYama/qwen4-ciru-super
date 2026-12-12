@@ -498,28 +498,43 @@ kernel.def target(@dflash_wave32) @dflash_matrix_q8_wide(%live_rows: index, %out
   kernel.return
 }
 
-// Helper command dispatching wide Q8 matrix (>= 128 rows), small Q8 matrix (16..127 rows),
-// or batched-8 Q8 dot (< 16 rows).
+// Helper command dispatching wide Q8 matrix (>= 128 rows), small Q8 matrix (17..127 rows),
+// or batched-8 Q8 dot (<= 16 rows). Compile-time erases dead WMMA launches when capacity <= 16 (or < 128)!
 command.def public @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
   %c128 = index.constant 128 : index
-  %very_wide_rows = index.cmp uge, %live_rows, %c128 : index
-  %very_wide_out = index.cmp uge, %outputs, %c128 : index
-  %use_wide = scalar.andi %very_wide_rows, %very_wide_out : i1
-  %wide_rows = index.cmp uge, %live_rows, %c16 : index
-  %wide_out = index.cmp uge, %outputs, %c64 : index
-  %use_small_mat_raw = scalar.andi %wide_rows, %wide_out : i1
-  %not_wide = scalar.xori %use_wide, %very_wide_rows : i1
-  %use_mat_only = scf.select %use_wide, %c0, %live_rows : index
-  %small_mat_rows = scf.select %use_small_mat_raw, %use_mat_only, %c0 : index
-  %wide_mat_rows = scf.select %use_wide, %live_rows, %c0 : index
-  %dot_rows = scf.select %use_small_mat_raw, %c0, %live_rows : index
-  command.concurrent {
-    kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
-    kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
-    kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+  %can_mat_rows = index.cmp ugt, %capacity, %c16 : index
+  %can_mat_out = index.cmp uge, %outputs, %c64 : index
+  %allow_mat = scalar.andi %can_mat_rows, %can_mat_out : i1
+  scf.if %allow_mat {
+    %can_wide_rows = index.cmp uge, %capacity, %c128 : index
+    %can_wide_out = index.cmp uge, %outputs, %c128 : index
+    %allow_wide = scalar.andi %can_wide_rows, %can_wide_out : i1
+    scf.if %allow_wide {
+      %use_wide = index.cmp uge, %live_rows, %c128 : index
+      %use_mat = index.cmp ugt, %live_rows, %c16 : index
+      %not_wide_rows = scf.select %use_wide, %c0, %live_rows : index
+      %small_mat_rows = scf.select %use_mat, %not_wide_rows, %c0 : index
+      %wide_mat_rows = scf.select %use_wide, %live_rows, %c0 : index
+      %dot_rows = scf.select %use_mat, %c0, %live_rows : index
+      command.concurrent {
+        kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+      }
+    } else {
+      %use_mat = index.cmp ugt, %live_rows, %c16 : index
+      %small_mat_rows = scf.select %use_mat, %live_rows, %c0 : index
+      %dot_rows = scf.select %use_mat, %c0, %live_rows : index
+      command.concurrent {
+        kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+      }
+    }
+  } else {
+    kernel.launch @dflash_linear_q8[%live_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
   }
   command.return
 }
