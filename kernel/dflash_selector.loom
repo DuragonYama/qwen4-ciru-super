@@ -609,6 +609,350 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_masked: index) {
   kernel.return
 }
 
+// Order-preserving F32 -> u32 key (exact match to sampling.loom:@sampling_key upper 32 bits).
+func.def inline @dflash_ordered_f32(%value: f32) -> (i32) {
+  %value_bits = scalar.bitcast %value : f32 to i32
+  %zero32 = scalar.constant 0 : i32
+  %magnitude_mask = scalar.constant 2147483647 : i32
+  %magnitude = scalar.andi %value_bits, %magnitude_mask : i32
+  %is_zero = scalar.cmpi eq, %magnitude, %zero32 : i32
+  %bits = scf.select %is_zero, %zero32, %value_bits : i32
+  %sign = scalar.constant -2147483648 : i32
+  %all_bits = scalar.constant -1 : i32
+  %negative = scalar.cmpi slt, %bits, %zero32 : i32
+  %mask = scf.select %negative, %all_bits, %sign : i32
+  %ordered = scalar.xori %bits, %mask : i32
+  func.return %ordered : i32
+}
+
+// Exact inverse of @dflash_ordered_f32 (0.000-ULP for all finite BF16->F32 logits).
+func.def inline @dflash_unorder_f32(%ord: i32) -> (f32) {
+  %zero32 = scalar.constant 0 : i32
+  %sign = scalar.constant -2147483648 : i32
+  %all_bits = scalar.constant -1 : i32
+  %is_pos = scalar.cmpi slt, %ord, %zero32 : i32
+  %mask = scf.select %is_pos, %sign, %all_bits : i32
+  %bits = scalar.xori %ord, %mask : i32
+  %val = scalar.bitcast %bits : i32 to f32
+  func.return %val : f32
+}
+
+// Single compare-exchange step inside 32-lane wave bitonic sort on unsigned (hi, lo) 64-bit key.
+func.def inline @dflash_b32_step(%hi: i32, %lo: i32, %l32: i32, %j: i32, %k2: i32) -> (i32, i32) {
+  %z32 = scalar.constant 0 : i32 %w32 = scalar.constant 32 : i32
+  %hp, %_h = kernel.subgroup.shuffle<xor> %hi, %j, %w32 : i32, i32, i32
+  %lp, %_l = kernel.subgroup.shuffle<xor> %lo, %j, %w32 : i32, i32, i32
+  %lt_h = scalar.cmpi ult, %hi, %hp : i32
+  %eq_h = scalar.cmpi eq, %hi, %hp : i32
+  %lt_l = scalar.cmpi ult, %lo, %lp : i32
+  %eq_lt = scalar.andi %eq_h, %lt_l : i1
+  %self_lt = scalar.ori %lt_h, %eq_lt : i1
+  %gt_h = scalar.cmpi ugt, %hi, %hp : i32
+  %gt_l = scalar.cmpi ugt, %lo, %lp : i32
+  %eq_gt = scalar.andi %eq_h, %gt_l : i1
+  %self_gt = scalar.ori %gt_h, %eq_gt : i1
+  %kb = scalar.andi %l32, %k2 : i32
+  %dir_desc = scalar.cmpi eq, %kb, %z32 : i32
+  %jb = scalar.andi %l32, %j : i32
+  %is_lo = scalar.cmpi eq, %jb, %z32 : i32
+  %want_max = scalar.cmpi eq, %dir_desc, %is_lo : i1
+  %take_peer = scf.select %want_max, %self_lt, %self_gt : i1
+  %nh = scf.select %take_peer, %hp, %hi : i32
+  %nl = scf.select %take_peer, %lp, %lo : i32
+  func.return %nh, %nl : i32, i32
+}
+
+// Pure in-wave 32-lane bitonic sort DESCENDING on unsigned (hi, lo) key (0 LDS, 0 WG barriers!).
+func.def inline @dflash_bitonic32_desc(%hi0: i32, %lo0: i32, %wlane: index) -> (i32, i32) {
+  %l32 = index.cast %wlane : index to i32
+  %c1 = scalar.constant 1 : i32 %c2 = scalar.constant 2 : i32 %c4 = scalar.constant 4 : i32
+  %c8 = scalar.constant 8 : i32 %c16 = scalar.constant 16 : i32 %c32 = scalar.constant 32 : i32
+  // Stage k=1 (k2=2)
+  %h1, %l1 = func.call @dflash_b32_step(%hi0, %lo0, %l32, %c1, %c2) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  // Stage k=2 (k2=4)
+  %h2, %l2 = func.call @dflash_b32_step(%h1, %l1, %l32, %c2, %c4) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h3, %l3 = func.call @dflash_b32_step(%h2, %l2, %l32, %c1, %c4) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  // Stage k=4 (k2=8)
+  %h4, %l4 = func.call @dflash_b32_step(%h3, %l3, %l32, %c4, %c8) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h5, %l5 = func.call @dflash_b32_step(%h4, %l4, %l32, %c2, %c8) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h6, %l6 = func.call @dflash_b32_step(%h5, %l5, %l32, %c1, %c8) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  // Stage k=8 (k2=16)
+  %h7, %l7 = func.call @dflash_b32_step(%h6, %l6, %l32, %c8, %c16) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h8, %l8 = func.call @dflash_b32_step(%h7, %l7, %l32, %c4, %c16) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h9, %l9 = func.call @dflash_b32_step(%h8, %l8, %l32, %c2, %c16) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h10, %l10 = func.call @dflash_b32_step(%h9, %l9, %l32, %c1, %c16) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  // Stage k=16 (k2=32 -> always descending for lane 0..31!)
+  %h11, %l11 = func.call @dflash_b32_step(%h10, %l10, %l32, %c16, %c32) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h12, %l12 = func.call @dflash_b32_step(%h11, %l11, %l32, %c8, %c32) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h13, %l13 = func.call @dflash_b32_step(%h12, %l12, %l32, %c4, %c32) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h14, %l14 = func.call @dflash_b32_step(%h13, %l13, %l32, %c2, %c32) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  %h15, %l15 = func.call @dflash_b32_step(%h14, %l14, %l32, %c1, %c32) : (i32, i32, i32, i32, i32) -> (i32, i32)
+  func.return %h15, %l15 : i32, i32
+}
+
+// 3-barrier wave-tree merge of 8 waves' top-16 -> Wave 0 lanes 0..15 hold exact global top-16 DESC!
+func.def inline @dflash_merge8_top16(
+  %wave: index, %wlane: index, %hi: i32, %lo: i32,
+  %lds_hi: view<128xi32>, %lds_lo: view<128xi32>
+) -> (i32, i32) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index %c16 = index.constant 16 : index %c32 = index.constant 32 : index
+  %c127 = index.constant 127 : index
+  %in16 = index.cmp ult, %wlane, %c16 : index
+  scf.if %in16 {
+    %dst0 = index.madd %wave, %c16, %wlane : index
+    %dst0_b = index.min %dst0, %c127 : index
+    view.store %hi, %lds_hi[%dst0_b] : i32, view<128xi32>
+    view.store %lo, %lds_lo[%dst0_b] : i32, view<128xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Step 1: waves 0..3 merge pairs -> 64 entries
+  %lt4 = index.cmp ult, %wave, %c4 : index
+  scf.if %lt4 {
+    %src1 = index.madd %wave, %c32, %wlane : index
+    %src1_b = index.min %src1, %c127 : index
+    %rh1 = view.load %lds_hi[%src1_b] : view<128xi32> -> i32
+    %rl1 = view.load %lds_lo[%src1_b] : view<128xi32> -> i32
+    %mh1, %ml1 = func.call @dflash_bitonic32_desc(%rh1, %rl1, %wlane) : (i32, i32, index) -> (i32, i32)
+    scf.if %in16 {
+      %dst1 = index.madd %wave, %c16, %wlane : index
+      %dst1_b = index.min %dst1, %c127 : index
+      view.store %mh1, %lds_hi[%dst1_b] : i32, view<128xi32>
+      view.store %ml1, %lds_lo[%dst1_b] : i32, view<128xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Step 2: waves 0..1 merge pairs -> 32 entries
+  %lt2 = index.cmp ult, %wave, %c2 : index
+  scf.if %lt2 {
+    %src2 = index.madd %wave, %c32, %wlane : index
+    %src2_b = index.min %src2, %c127 : index
+    %rh2 = view.load %lds_hi[%src2_b] : view<128xi32> -> i32
+    %rl2 = view.load %lds_lo[%src2_b] : view<128xi32> -> i32
+    %mh2, %ml2 = func.call @dflash_bitonic32_desc(%rh2, %rl2, %wlane) : (i32, i32, index) -> (i32, i32)
+    scf.if %in16 {
+      %dst2 = index.madd %wave, %c16, %wlane : index
+      %dst2_b = index.min %dst2, %c127 : index
+      view.store %mh2, %lds_hi[%dst2_b] : i32, view<128xi32>
+      view.store %ml2, %lds_lo[%dst2_b] : i32, view<128xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Step 3: wave 0 merges final 32 entries -> lanes 0..15 hold exact global top-16!
+  %is_w0 = index.cmp eq, %wave, %c0 : index
+  %fh, %fl = scf.if %is_w0 -> (i32, i32) {
+    %wlane_b = index.min %wlane, %c127 : index
+    %rh3 = view.load %lds_hi[%wlane_b] : view<128xi32> -> i32
+    %rl3 = view.load %lds_lo[%wlane_b] : view<128xi32> -> i32
+    %mh3, %ml3 = func.call @dflash_bitonic32_desc(%rh3, %rl3, %wlane) : (i32, i32, index) -> (i32, i32)
+    scf.yield %mh3, %ml3 : i32, i32
+  } else {
+    %z32 = scalar.constant 0 : i32
+    scf.yield %z32, %z32 : i32, i32
+  }
+  func.return %fh, %fl : i32, i32
+}
+
+// Fast Fused Block-Max Top-16 Extraction (0.000-ULP exact to @dflash_topk16!):
+// Consumes per-32-col block maxima emitted by @g4_head_*_bmax (12 KB/row vs 197 KB/row),
+// skips Pass 1 full-vocab scan completely, guarantees exact top-16 under excluded token via
+// top-16 non-excluded blocks + excl_blk (<=17 blocks = <=544 logits), and uses 3-barrier
+// wave-tree bitonic merge (7 WG barriers total vs 34, 1.1 KiB LDS vs 16 KiB!).
+kernel.def target(@dflash_sel_wave32) @dflash_topk16_bmax(%live_masked: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%live_masked, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %plan_arg: buffer, %carry_arg: buffer, %logits_arg: buffer, %bmax_arg: buffer, %top_ids_arg: buffer, %top_scores_arg: buffer) {
+  %epoch, %origins, %block_epoch, %span_meta, %plan, %carry, %logits, %bmax, %top_ids, %top_scores = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %plan_arg, %carry_arg, %logits_arg, %bmax_arg, %top_ids_arg, %top_scores_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %max_spans = config.get @flash_next.token_count : index
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index %c16 = index.constant 16 : index %c17 = index.constant 17 : index
+  %c32 = index.constant 32 : index %c128 = index.constant 128 : index
+  %c3072 = index.constant 3072 : index %c3074 = index.constant 3074 : index
+  %c7751 = index.constant 7751 : index %c7753 = index.constant 7753 : index %c7759 = index.constant 7759 : index
+  %c9999 = index.constant 9999 : index
+  %c98304 = index.constant 98304 : index %c149728 = index.constant 149728 : index
+  %c248044 = index.constant 248044 : index %c248077 = index.constant 248077 : index %c248319 = index.constant 248319 : index
+  %max_masked = index.mul %max_spans, %c15 : index
+  %max_masked_m1 = index.sub %max_masked, %c1 : index
+  %row = kernel.workgroup.id<x> : index
+  %wave_r = kernel.subgroup.id : index %wave = index.assume %wave_r [range(%wave_r, 0, 7)] : index
+  %wlane_r = kernel.subgroup.lane.id : index %wlane = index.assume %wlane_r [range(%wlane_r, 0, 31)] : index
+  %origin = index.constant 0 : offset
+  %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %mper_w = view.load %bheader[2] : view<3xi32> -> i32
+  %scnt_v = index.cast %scnt_w : i32 to index
+  %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %mper_v = index.cast %mper_w : i32 to index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
+  %total = index.mul %scnt, %m_per : index
+  %live = index.cmp ult, %row, %total : index
+  // Compact 1,104 B LDS: 128 hi + 128 lo + 17 chosen 32-col block IDs!
+  %b512 = index.constant 512 : offset %b80 = index.constant 80 : offset
+  %hi_lds = buffer.alloca<workgroup> align(16) %b512 : buffer
+  %lo_lds = buffer.alloca<workgroup> align(16) %b512 : buffer
+  %ch_lds = buffer.alloca<workgroup> align(16) %b80 : buffer
+  %lds_hi = buffer.view %hi_lds[%origin] : buffer -> view<128xi32>
+  %lds_lo = buffer.view %lo_lds[%origin] : buffer -> view<128xi32>
+  %chosen_v = buffer.view %ch_lds[%origin] : buffer -> view<17xi32>
+  scf.if %live {
+    %row_b = index.min %row, %max_masked_m1 : index
+    %s_raw = index.div %row_b, %m_per : index
+    %s = index.assume %s_raw [lt(%s_raw, %max_spans)] : index
+    %plan_v = buffer.view %plan[%origin] : buffer -> view<[%max_spans]x2xi32>
+    %mode_w = view.load %plan_v[%s, 0] : view<[%max_spans]x2xi32> -> i32
+    %cols_w = view.load %plan_v[%s, 1] : view<[%max_spans]x2xi32> -> i32
+    %c0_i32 = scalar.constant 0 : i32
+    %all_bits = scalar.constant -1 : i32
+    %full = scalar.cmpi ne, %mode_w, %c0_i32 : i32
+    %cols_v = index.cast %cols_w : i32 to index
+    %cols = index.assume %cols_v [range(%cols_v, 16, 248077)] : index
+    %n_blocks = scf.select %full, %c7753, %c3074 : index
+    // Check if tool-open token 248058 is excluded by policy
+    %orig_v = buffer.view %origins[%origin] : buffer -> view<[%max_spans]x3xi32>
+    %sel_w = view.load %orig_v[%s, 1] : view<[%max_spans]x3xi32> -> i32
+    %sel_v = index.cast %sel_w : i32 to index
+    %sel = index.assume %sel_v [range(%sel_v, 0, 32767), lt(%sel_v, %packet_capacity)] : index
+    %id_origin = func.call @qwen38_packet_identity_origin(%packet_capacity) : (index) -> (offset)
+    %identities = buffer.view %epoch[%id_origin] : buffer -> view<[%packet_capacity]x2xi32>
+    %pol_own_w = view.load %identities[%sel, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %pol_own_v = index.cast %pol_own_w : i32 to index
+    %pol_own = index.assume %pol_own_v [ge(%pol_own_v, 0), lt(%pol_own_v, %packet_capacity)] : index
+    %pol_origin = func.call @qwen38_packet_policy_origin(%packet_capacity) : (index) -> (offset)
+    %pol_stride = index.constant 24 : offset
+    %pol_rel = index.scale %pol_own, %pol_stride : index, offset -> offset
+    %pol_off = index.add %pol_origin, %pol_rel : offset
+    %pol_words = buffer.view %epoch[%pol_off] : buffer -> view<6xi32>
+    %pflags = view.load %pol_words[3] : view<6xi32> -> i32
+    %tool_bit = scalar.constant 2 : i32
+    %perm = scalar.andi %pflags, %tool_bit : i32
+    %dis = scalar.cmpi ne, %perm, %c0_i32 : i32
+    %tool_id = scalar.constant 248058 : i32
+    %excluded = scf.select %dis, %tool_id, %all_bits : i32
+    %excl_blk_raw = scf.select %full, %c7751, %c3072 : index
+    %excl_blk = scf.select %dis, %excl_blk_raw, %c9999 : index
+
+    // Pass 1: find top-16 non-excluded 32-col blocks from fused bmax (12 KB/row, 3 WG barriers!)
+    %bmax_v = buffer.view %bmax[%origin] : buffer -> view<[%max_masked]x7760xf32>
+    %in_lo16 = index.cmp ult, %wlane, %c16 : index
+    %hi_off = scf.select %in_lo16, %c0, %c16 : index
+    %sub16 = index.sub %wlane, %hi_off : index
+    %w_start = index.mul %wave, %c16 : index
+    %p1_hi, %p1_lo = scf.for %base_b = [%w_start to %n_blocks step %c128](%ch = %c0_i32 : i32, %cl = %c0_i32 : i32) -> (i32, i32) {
+      %blk = index.add %base_b, %sub16 : index
+      %in_nb = index.cmp ult, %blk, %n_blocks : index
+      %not_exb = index.cmp ne, %blk, %excl_blk : index
+      %is_hi16 = index.cmp uge, %wlane, %c16 : index
+      %ld_ok0 = scalar.andi %in_nb, %not_exb : i1
+      %ld_ok = scalar.andi %ld_ok0, %is_hi16 : i1
+      %nh, %nl = scf.if %ld_ok -> (i32, i32) {
+        %blk_b = index.min %blk, %c7759 : index
+        %bv = view.load %bmax_v[%row_b, %blk_b] : view<[%max_masked]x7760xf32> -> f32
+        %ord = func.call @dflash_ordered_f32(%bv) : (f32) -> (i32)
+        %blk32 = index.cast %blk : index to i32
+        %inv_b = scalar.xori %blk32, %all_bits : i32
+        scf.yield %ord, %inv_b : i32, i32
+      } else {
+        scf.yield %c0_i32, %c0_i32 : i32, i32
+      }
+      %in_h = scf.select %in_lo16, %ch, %nh : i32
+      %in_l = scf.select %in_lo16, %cl, %nl : i32
+      %sh, %sl = func.call @dflash_bitonic32_desc(%in_h, %in_l, %wlane) : (i32, i32, index) -> (i32, i32)
+      scf.yield %sh, %sl : i32, i32
+    }
+    %b_hi, %b_lo = func.call @dflash_merge8_top16(%wave, %wlane, %p1_hi, %p1_lo, %lds_hi, %lds_lo) : (index, index, i32, i32, view<128xi32>, view<128xi32>) -> (i32, i32)
+    %is_w0 = index.cmp eq, %wave, %c0 : index
+    %w0_lo16 = scalar.andi %is_w0, %in_lo16 : i1
+    scf.if %w0_lo16 {
+      %has_b = scalar.cmpi ne, %b_hi, %c0_i32 : i32
+      %blk_dec = scalar.xori %b_lo, %all_bits : i32
+      %blk_st = scf.select %has_b, %blk_dec, %all_bits : i32
+      %wl_b = index.min %wlane, %c15 : index
+      view.store %blk_st, %chosen_v[%wl_b] : i32, view<17xi32>
+    }
+    %is_l0 = index.cmp eq, %wlane, %c0 : index
+    %is_w0l0 = scalar.andi %is_w0, %is_l0 : i1
+    scf.if %is_w0l0 {
+      %eb32 = index.cast %excl_blk_raw : index to i32
+      %eb_st = scf.select %dis, %eb32, %all_bits : i32
+      view.store %eb_st, %chosen_v[%c16] : i32, view<17xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Pass 2: scan <= 17 chosen 32-col blocks (<= 544 coalesced BF16 logits) -> 3-barrier wave-tree top-16!
+    %lv = buffer.view %logits[%origin] : buffer -> view<[%max_masked]x248320xbf16>
+    %ex16 = scalar.constant 16 : i32 %sw32 = scalar.constant 32 : i32
+    %p2_hi, %p2_lo = scf.for %bi = [%wave to %c17 step %c8](%ch = %c0_i32 : i32, %cl = %c0_i32 : i32) -> (i32, i32) {
+      %bi_b = index.min %bi, %c16 : index
+      %blk_w = view.load %chosen_v[%bi_b] : view<17xi32> -> i32
+      %blk_ok = scalar.cmpi sge, %blk_w, %c0_i32 : i32
+      %nh_out, %nl_out = scf.if %blk_ok -> (i32, i32) {
+        %blk_idx = index.cast %blk_w : i32 to index
+        %col = index.madd %blk_idx, %c32, %wlane : index
+        %inb = index.cmp ult, %col, %cols : index
+        %tok_h, %tok_l = scf.if %inb -> (i32, i32) {
+          %is_hi = index.cmp uge, %col, %c98304 : index
+          %not_full = scalar.xori %full, %inb : i1
+          %is_short_ctrl = scalar.andi %not_full, %is_hi : i1
+          %vid_ctrl = index.add %col, %c149728 : index
+          %vid_idx = scf.select %is_short_ctrl, %vid_ctrl, %col : index
+          %in_ctrl = scf.if %is_short_ctrl -> (i1) {
+            %ge_c = index.cmp uge, %vid_ctrl, %c248044 : index
+            %lt_c = index.cmp ult, %vid_ctrl, %c248077 : index
+            %ok_c = scalar.andi %ge_c, %lt_c : i1
+            scf.yield %ok_c : i1
+          } else {
+            scf.yield %inb : i1
+          }
+          %vid32 = index.cast %vid_idx : index to i32
+          %not_excl = scalar.cmpi ne, %vid32, %excluded : i32
+          %ok = scalar.andi %in_ctrl, %not_excl : i1
+          %res_h, %res_l = scf.if %ok -> (i32, i32) {
+            %col_b = index.min %col, %c248319 : index
+            %bf = view.load %lv[%row_b, %col_b] : view<[%max_masked]x248320xbf16> -> bf16
+            %fv = scalar.extf %bf : bf16 to f32
+            %ord = func.call @dflash_ordered_f32(%fv) : (f32) -> (i32)
+            %inv_v = scalar.xori %vid32, %all_bits : i32
+            scf.yield %ord, %inv_v : i32, i32
+          } else {
+            scf.yield %c0_i32, %c0_i32 : i32, i32
+          }
+          scf.yield %res_h, %res_l : i32, i32
+        } else {
+          scf.yield %c0_i32, %c0_i32 : i32, i32
+        }
+        // Merge lanes 0..15 of this 32-col block into running top-16 (lanes 0..15)
+        %lo_to_hi_h, %_1 = kernel.subgroup.shuffle<xor> %tok_h, %ex16, %sw32 : i32, i32, i32
+        %lo_to_hi_l, %_2 = kernel.subgroup.shuffle<xor> %tok_l, %ex16, %sw32 : i32, i32, i32
+        %m1_in_h = scf.select %in_lo16, %ch, %lo_to_hi_h : i32
+        %m1_in_l = scf.select %in_lo16, %cl, %lo_to_hi_l : i32
+        %m1_h, %m1_l = func.call @dflash_bitonic32_desc(%m1_in_h, %m1_in_l, %wlane) : (i32, i32, index) -> (i32, i32)
+        // Merge lanes 16..31 of this 32-col block into updated running top-16
+        %m2_in_h = scf.select %in_lo16, %m1_h, %tok_h : i32
+        %m2_in_l = scf.select %in_lo16, %m1_l, %tok_l : i32
+        %m2_h, %m2_l = func.call @dflash_bitonic32_desc(%m2_in_h, %m2_in_l, %wlane) : (i32, i32, index) -> (i32, i32)
+        scf.yield %m2_h, %m2_l : i32, i32
+      } else {
+        scf.yield %ch, %cl : i32, i32
+      }
+      scf.yield %nh_out, %nl_out : i32, i32
+    }
+    %f_hi, %f_lo = func.call @dflash_merge8_top16(%wave, %wlane, %p2_hi, %p2_lo, %lds_hi, %lds_lo) : (index, index, i32, i32, view<128xi32>, view<128xi32>) -> (i32, i32)
+    scf.if %w0_lo16 {
+      %tid_v = buffer.view %top_ids[%origin] : buffer -> view<[%max_masked]x16xi32>
+      %tsc_v = buffer.view %top_scores[%origin] : buffer -> view<[%max_masked]x16xf32>
+      %win_vid = scalar.xori %f_lo, %all_bits : i32
+      %win_score = func.call @dflash_unorder_f32(%f_hi) : (i32) -> (f32)
+      %wl_b = index.min %wlane, %c15 : index
+      view.store %win_vid, %tid_v[%row_b, %wl_b] : i32, view<[%max_masked]x16xi32>
+      view.store %win_score, %tsc_v[%row_b, %wl_b] : f32, view<[%max_masked]x16xf32>
+    }
+  }
+  kernel.return
+}
+
 // Low-rank bilinear selector chain (rank=256 = 8 Q8_0 blocks of 32) + coupled Philox4x32
 // Gumbel-Max proposals + 16-slot Logistic Dinkelbach verify-width controller + target publication.
 // Supports both B=8 (7 drafts) and B=16 (15 drafts) dynamically from %block_epoch[2].

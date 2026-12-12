@@ -59,11 +59,11 @@ kernel.decl @dflash_head_plan() launch(%epoch: buffer, %origins: buffer, %block_
 
 kernel.decl @g4_h256_q8_pack_cap(%active_rows: index) launch(%row_cap: index, %span_arg: buffer, %in_arg: buffer, %q8_arg: buffer, %sc_arg: buffer)
 
-kernel.decl @g4_head_m32(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_head_m32_bmax(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer, %bmax_arg: buffer)
 
-kernel.decl @g4_head_m32_short(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_head_m32_short_bmax(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer, %bmax_arg: buffer)
 
-kernel.decl @dflash_topk16(%live_masked: index) launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %plan: buffer, %carry: buffer, %logits: buffer, %top_ids: buffer, %top_scores: buffer)
+kernel.decl @dflash_topk16_bmax(%live_masked: index) launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %plan: buffer, %carry: buffer, %logits: buffer, %bmax: buffer, %top_ids: buffer, %top_scores: buffer)
 
 kernel.decl @dflash_chain_publish(%live_spans: index) launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %top_ids: buffer, %top_scores: buffer, %sel_hidden: buffer, %pred: buffer, %succ: buffer, %target_tokens: buffer, %results: buffer)
 
@@ -290,9 +290,12 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
   command.launch @dflash_project_q8[%live_masked, %max_masked, %d_hid, %d_sel](%masked_epoch, %masked, %w_sel_h, %sel_h) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
   %logit_row_bytes = index.constant 496640 : offset
   %logits_bytes = index.scale %max_masked, %logit_row_bytes : index, offset -> offset
+  %bmax_row_bytes = index.constant 31040 : offset
+  %bmax_bytes = index.scale %max_masked, %bmax_row_bytes : index, offset -> offset
   %top_stride = index.constant 64 : offset
   %top_bytes = index.scale %max_masked, %top_stride : index, offset -> offset
   %logits = buffer.alloca<global> align(256) %logits_bytes : buffer
+  %bmax = buffer.alloca<global> align(256) %bmax_bytes : buffer
   %top_ids = buffer.alloca<global> align(16) %top_bytes : buffer
   %top_scores = buffer.alloca<global> align(16) %top_bytes : buffer
   %need_m32_pad = index.cmp ugt, %max_masked, %c16 : index
@@ -308,10 +311,10 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
   %masked_sc = buffer.alloca<global> align(256) %msc_bytes : buffer
   kernel.launch @g4_h256_q8_pack_cap[%live_masked](%max_masked, %masked_epoch, %masked, %masked_q8, %masked_sc) : [index](index, buffer, buffer, buffer, buffer)
   command.concurrent {
-    kernel.launch @g4_head_m32_short[%short_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
-    kernel.launch @g4_head_m32[%full_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+    kernel.launch @g4_head_m32_short_bmax[%short_head_rows](%max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits, %bmax) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer)
+    kernel.launch @g4_head_m32_bmax[%full_head_rows](%max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits, %bmax) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer)
   }
-  kernel.launch @dflash_topk16[%live_masked](%epoch, %origins, %masked_epoch, %span_meta, %head_plan, %carry, %logits, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @dflash_topk16_bmax[%live_masked](%epoch, %origins, %masked_epoch, %span_meta, %head_plan, %carry, %logits, %bmax, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @dflash_chain_publish[%live_spans](%epoch, %origins, %masked_epoch, %span_meta, %top_ids, %top_scores, %sel_h, %w_sel_pred, %w_sel_succ, %target_tokens, %results) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<248320x8x34xi8>, view<248320x8x34xi8>, buffer, buffer)
   kernel.launch @dflash_compact_target(%epoch, %target_tokens) : (buffer, buffer)
   command.return
