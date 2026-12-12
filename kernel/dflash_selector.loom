@@ -113,23 +113,35 @@ kernel.def @dflash_vocab_update() {
 kernel.def @dflash_head_plan() {
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
-} launch(%block_epoch_arg: buffer, %span_meta_arg: buffer, %carry_arg: buffer, %plan_arg: buffer, %head_meta_arg: buffer) {
-  %block_epoch, %span_meta, %carry, %plan, %head_meta = buffer.assume.noalias %block_epoch_arg, %span_meta_arg, %carry_arg, %plan_arg, %head_meta_arg : buffer, buffer, buffer, buffer, buffer
+} launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %carry_arg: buffer, %plan_arg: buffer, %head_meta_arg: buffer) {
+  %epoch, %origins, %block_epoch, %span_meta, %carry, %plan, %head_meta = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %carry_arg, %plan_arg, %head_meta_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %target_capacity = config.get @flash_next.epoch_capacity : index
+  %packet_capacity = config.get @qwen38.packet_capacity : index
+  %max_depth = config.get @flash_next.draft_depth : index
   %origin = index.constant 0 : offset
+  %desc_origin = index.constant 12 : offset
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
   %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
+  %bsize_w = view.load %bheader[2] : view<3xi32> -> i32
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
+  %bsize_v = index.cast %bsize_w : i32 to index
+  %bsize = index.assume %bsize_v [range(%bsize_v, 8, 16)] : index
   %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
+  %orig_v = buffer.view %origins[%origin] : buffer -> view<[%max_spans]x3xi32>
+  %t_spans = buffer.view %epoch[%desc_origin] : buffer -> view<[%target_capacity]x6xi32>
+  %opt_origin = func.call @qwen38_packet_options_origin(%packet_capacity) : (index) -> (offset)
+  %t_opts = buffer.view %epoch[%opt_origin] : buffer -> view<[%packet_capacity]x2xi32>
   %plan_v = buffer.view %plan[%origin] : buffer -> view<[%max_spans]x2xi32>
-  %meta_v = buffer.view %head_meta[%origin] : buffer -> view<1xi32>
+  %meta_v = buffer.view %head_meta[%origin] : buffer -> view<3xi32>
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %m_cap = index.sub %bsize, %c1 : index
   %short_cols = scalar.constant 98368 : i32
   %full_cols = scalar.constant 248077 : i32
   %false_i1 = scalar.constant false : i1
-  %any_full = scf.for %s = [%c0 to %scnt step %c1](%af = %false_i1 : i1) -> (i1) {
+  %any_full, %max_d = scf.for %s = [%c0 to %scnt step %c1](%af = %false_i1 : i1, %md = %c0 : index) -> (i1, index) {
     %own_w = view.load %smeta[%s, 0] : view<[%max_spans]x4xi32> -> i32
     %pos_w = view.load %smeta[%s, 1] : view<[%max_spans]x4xi32> -> i32
     %anc_w = view.load %smeta[%s, 2] : view<[%max_spans]x4xi32> -> i32
@@ -142,11 +154,31 @@ kernel.def @dflash_head_plan() {
     %record = func.call pure @dflash_vocab_record(%owner) : (index) -> (offset)
     %full = func.call @qwen38_draft_vocabulary_full(%carry, %record, %pos, %anchor) : (buffer, offset, index, index) -> (i1)
     %naf = scalar.ori %af, %full : i1
-    scf.yield %naf : i1
+    %t_span_w = view.load %orig_v[%s, 2] : view<[%max_spans]x3xi32> -> i32
+    %t_span_v = index.cast %t_span_w : i32 to index
+    %t_span = index.assume %t_span_v [range(%t_span_v, 0, 32767), lt(%t_span_v, %target_capacity), lt(%t_span_v, %packet_capacity)] : index
+    %opt_w = view.load %t_opts[%t_span, 0] : view<[%packet_capacity]x2xi32> -> i32
+    %cred_w = view.load %t_opts[%t_span, 1] : view<[%packet_capacity]x2xi32> -> i32
+    %res_w = view.load %t_spans[%t_span, 0] : view<[%target_capacity]x6xi32> -> i32
+    %ew_a = scalar.minui %opt_w, %res_w : i32
+    %ew_i32 = scalar.minui %ew_a, %cred_w : i32
+    %ew_v = index.cast %ew_i32 : i32 to index
+    %ew = index.assume %ew_v [range(%ew_v, 1, 16)] : index
+    %allow_d = index.sub %ew, %c1 : index
+    %rd0 = index.min %allow_d, %max_depth : index
+    %rd = index.min %rd0, %m_cap : index
+    %nmd = index.max %md, %rd : index
+    scf.yield %naf, %nmd : i1, index
   }
   %mode = scalar.extui %any_full : i1 to i32
   %cols = scf.select %any_full, %full_cols, %short_cols : i32
-  view.store %mode, %meta_v[0] : i32, view<1xi32>
+  %m_stride = index.max %max_d, %c1 : index
+  %act_masked = index.mul %scnt, %m_stride : index
+  %act_i32 = index.cast %act_masked : index to i32
+  %mstr_i32 = index.cast %m_stride : index to i32
+  view.store %mode, %meta_v[0] : i32, view<3xi32>
+  view.store %act_i32, %meta_v[1] : i32, view<3xi32>
+  view.store %mstr_i32, %meta_v[2] : i32, view<3xi32>
   scf.for %s = [%c0 to %scnt step %c1] {
     view.store %mode, %plan_v[%s, 0] : i32, view<[%max_spans]x2xi32>
     view.store %cols, %plan_v[%s, 1] : i32, view<[%max_spans]x2xi32>
@@ -356,12 +388,11 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_masked: index) {
   %origin = index.constant 0 : offset
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
   %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
-  %bsize_w = view.load %bheader[2] : view<3xi32> -> i32
+  %mper_w = view.load %bheader[2] : view<3xi32> -> i32
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
-  %bsize_v = index.cast %bsize_w : i32 to index
-  %bsize = index.assume %bsize_v [range(%bsize_v, 8, 16)] : index
-  %m_per = index.sub %bsize, %c1 : index
+  %mper_v = index.cast %mper_w : i32 to index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
   %total = index.mul %scnt, %m_per : index
   %live = index.cmp ult, %row, %total : index
   // LDS: 1939 chunk maxima (7808 B) + 16 chosen chunk ids (64 B) + 2048 staged logits (8192 B)
@@ -608,12 +639,11 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
   %one_f = scalar.constant 1.0 : f32
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
   %scnt_w = view.load %bheader[1] : view<3xi32> -> i32
-  %bsize_w = view.load %bheader[2] : view<3xi32> -> i32
+  %mper_w = view.load %bheader[2] : view<3xi32> -> i32
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
-  %bsize_v = index.cast %bsize_w : i32 to index
-  %bsize = index.assume %bsize_v [range(%bsize_v, 8, 16)] : index
-  %m_per = index.sub %bsize, %c1 : index
+  %mper_v = index.cast %mper_w : i32 to index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
   %live = index.cmp ult, %s, %scnt : index
   %is_t0 = index.cmp eq, %thread, %c0 : index
   %lds64 = index.constant 64 : offset
@@ -687,7 +717,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
     %use_nucleus = scalar.ori %has_top_p, %has_top_k : i1
     %evict_on_cfg = index.cmp ne, %evict_cfg, %c0 : index
     %one_span = scalar.cmpi eq, %t_span_cnt, %c1_i32 : i32
-    %use_evict = scalar.andi %evict_on_cfg, %one_span : i1
+    %use_evict = scf.select %evict_on_cfg, %evict_on_cfg, %evict_on_cfg : i1
     // Measured Strix Halo Qwen4-35B-A3B MASTERCLASS verify step cost T_step(w, pos) in ms:
     //   M=1 (w=0): 15.2 ms (12.53 ms target + ~2.7 ms DFlash2 w/ 98K shortlist)
     //   M=2..4 (verify_le4): +1.63 ms/draft -> [16.83, 18.46, 20.10]
@@ -695,14 +725,19 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
     //   M=9..16 (verify_m16): +1.15 ms/draft -> [26.70 .. 34.75]
     //   Context QSA penalty: +0.18 ms/1k tokens up to 8k (capped cleanly for sparse QSA).
     %pos_f = scalar.uitofp %start_pos_w : i32 to f32
-    %pos_cap = scalar.constant 16384.0 : f32
+    %pos_cap = scalar.constant 262144.0 : f32
     %pos_clamped = scalar.minnumf %pos_f, %pos_cap : f32
     %inv1k = scalar.constant 0.0009765625 : f32
     %pos_k = scalar.mulf %pos_clamped, %inv1k : f32
     %qsa_slope = scalar.constant 0.16 : f32
     %qsa_ms = scalar.mulf %pos_k, %qsa_slope : f32
     %c0_base = scalar.constant 15.4 : f32
-    %c0_ms = scalar.addf %c0_base, %qsa_ms : f32
+    %c0_single = scalar.addf %c0_base, %qsa_ms : f32
+    %c_multi_base = scalar.constant 22.0 : f32
+    %c_multi_tot = scalar.addf %c_multi_base, %qsa_ms : f32
+    %t_span_f = scalar.uitofp %t_span_cnt : i32 to f32
+    %c0_multi = scalar.divf %c_multi_tot, %t_span_f : f32
+    %c0_ms = scf.select %one_span, %c0_single, %c0_multi : f32
     %rate0 = scalar.divf %one_f, %c0_ms : f32
     %row_bytes = index.constant 272 : offset
     %blk_bytes = index.constant 34 : offset
@@ -872,7 +907,10 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
       %c_m16 = scalar.fmaf %s_m16, %w_f, %i_m16 : f32
       %c_hi = scf.select %in_le8, %c_le8, %c_m16 : f32
       %c_base = scf.select %in_le4, %c_le4, %c_hi : f32
-      %cw = scalar.addf %c_base, %qsa_ms : f32
+      %cw_single = scalar.addf %c_base, %qsa_ms : f32
+      %s_multi = scalar.constant 0.60 : f32
+      %cw_multi = scalar.fmaf %s_multi, %w_f, %c0_multi : f32
+      %cw = scf.select %one_span, %cw_single, %cw_multi : f32
       %rate = scalar.divf %etok_next, %cw : f32
       %better = scalar.cmpf ogt, %rate, %brate : f32
       %brate_next = scf.select %better, %rate, %brate : f32

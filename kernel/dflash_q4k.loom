@@ -471,3 +471,540 @@ kernel.def target(@dflash_q4k_wave32) @dflash_linear_q6k(%live_rows: index, %out
   }
   kernel.return
 }
+
+
+// ============================================================================
+// C1: Dual-Channel Zero-Shuffle Q4_K WMMA (M_tile=64, N_tile=32, K_tile=64)
+// Reads 5-layer DFlash2 Q4_K weights (129.4 MiB) STRICTLY ONCE for M=16..64
+// (-50% HBM at c=1 B=16 & c=2, -75% at c=4, -87.5% at c=8!).
+// 9 KiB LDS x_lds[64x72xf16] (stride 72 = 0 bank conflicts!), <=112 VGPRs.
+// ============================================================================
+
+func.def inline @dflash_q4k_deq16(%pk: vector<4xi32>, %part: index, %sv: vector<16xf16>, %bv: vector<16xf16>) -> (vector<16xf16>) {
+  %c1 = index.constant 1 : index
+  %sh0 = scalar.constant 0 : i8
+  %sh4 = scalar.constant 4 : i8
+  %hi = index.cmp eq, %part, %c1 : index
+  %sh = scf.select %hi, %sh4, %sh0 : i8
+  %shv = vector.splat %sh : vector<16xi8>
+  %m15 = vector.splati 15 : vector<16xi8>
+  %b_raw = vector.bitcast %pk : vector<4xi32> to vector<16xi8>
+  %s0 = vector.shrui %b_raw, %shv : vector<16xi8>
+  %b0 = vector.andi %s0, %m15 : vector<16xi8>
+  %q = vector.uitofp %b0 : vector<16xi8> to vector<16xf16>
+  %h = vector.fmaf %q, %sv, %bv : vector<16xf16>
+  func.return %h : vector<16xf16>
+}
+
+func.def inline @dflash_q4k_wmma(%xv: view<64x72xf16>, %xr_a: index, %k_off: index, %w16: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c16 = index.constant 16 : index
+  %xr = index.assume %xr_a [range(%xr_a, 0, 63)] : index
+  %kb = index.assume %k_off [range(%k_off, 0, 48)] : index
+  %a16 = vector.load %xv[%xr, %kb] : view<64x72xf16> -> vector<16xf16>
+  %lf = vector.fragment<lhs> %a16 shape [%c16, %c16] : vector<16xf16>
+  %rf = vector.fragment<rhs> %w16 shape [%c16, %c16] : vector<16xf16>
+  %af = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %lf, %rf, %af : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  func.return %d : vector<8xf32>
+}
+
+func.def inline @dflash_q4k_load_x_pg(%cap: index, %inputs: index, %iv: view<[%cap]x[%inputs]xbf16>, %m_base: index, %chunk_live: index, %m_pad: index, %k_pg: index, %tid: index, %r_step: index, %xv: view<64x72xf16>) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %r_sub = index.div %tid, %c8 : index
+  %k_ch = index.rem %tid, %c8 : index
+  %k_loc = index.mul %k_ch, %c8 : index
+  %k_loc_b = index.assume %k_loc [range(%k_loc, 0, 56)] : index
+  %k_g = index.add %k_pg, %k_loc : index
+  %k_gb = index.assume %k_g [ge(%k_g, 0), lt(%k_g, %inputs)] : index
+  %z8h = vector.splatf 0.0 : vector<8xf16>
+  %hi_lim = vector.splatf 65504.0 : vector<8xf32>
+  %lo_lim = vector.splatf -65504.0 : vector<8xf32>
+  scf.for %rb = [%c0 to %m_pad step %r_step] {
+    %ri = index.add %rb, %r_sub : index
+    %ri_b = index.assume %ri [range(%ri, 0, 63)] : index
+    %ok = index.cmp ult, %ri, %chunk_live : index
+    %vh = scf.if %ok -> (vector<8xf16>) {
+      %row_raw = index.add %m_base, %ri : index
+      %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %cap)] : index
+      %xb = vector.load %iv[%row, %k_gb] : view<[%cap]x[%inputs]xbf16> -> vector<8xbf16>
+      %xf = vector.extf %xb : vector<8xbf16> to vector<8xf32>
+      %xc0 = vector.minnumf %xf, %hi_lim : vector<8xf32>
+      %xc1 = vector.maxnumf %xc0, %lo_lim : vector<8xf32>
+      %xh = vector.fptrunc %xc1 : vector<8xf32> to vector<8xf16>
+      scf.yield %xh : vector<8xf16>
+    } else {
+      scf.yield %z8h : vector<8xf16>
+    }
+    vector.store %vh, %xv[%ri_b, %k_loc_b] : vector<8xf16>, view<64x72xf16>
+  }
+  func.return
+}
+
+func.def inline @dflash_q4k_pg_deq4(%w: buffer, %qs_base: offset, %hdr: vector<4xi32>, %pg: index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %b16 = index.constant 16 : offset
+  %b32 = index.constant 32 : offset
+  %poff = index.scale %pg, %b32 : index, offset -> offset
+  %p0o = index.add %qs_base, %poff : offset
+  %p1o = index.add %p0o, %b16 : offset
+  %v0 = buffer.view %w[%p0o] : buffer -> view<4xi32>
+  %v1 = buffer.view %w[%p1o] : buffer -> view<4xi32>
+  %q0 = vector.load %v0[0] : view<4xi32> -> vector<4xi32>
+  %q1 = vector.load %v1[0] : view<4xi32> -> vector<4xi32>
+  %g_ev = index.mul %pg, %c2 : index
+  %g_od = index.add %g_ev, %c1 : index
+  %se, %me = func.call @ggml_q4_k_scaled_metadata(%hdr, %g_ev) : (vector<4xi32>, index) -> (f32, f32)
+  %so, %mo = func.call @ggml_q4_k_scaled_metadata(%hdr, %g_od) : (vector<4xi32>, index) -> (f32, f32)
+  %be = scalar.negf %me : f32
+  %bo = scalar.negf %mo : f32
+  %se_h = scalar.fptrunc %se : f32 to f16
+  %be_h = scalar.fptrunc %be : f32 to f16
+  %so_h = scalar.fptrunc %so : f32 to f16
+  %bo_h = scalar.fptrunc %bo : f32 to f16
+  %sev = vector.splat %se_h : vector<16xf16>
+  %bev = vector.splat %be_h : vector<16xf16>
+  %sov = vector.splat %so_h : vector<16xf16>
+  %bov = vector.splat %bo_h : vector<16xf16>
+  %w0 = func.call @dflash_q4k_deq16(%q0, %c0, %sev, %bev) : (vector<4xi32>, index, vector<16xf16>, vector<16xf16>) -> (vector<16xf16>)
+  %w1 = func.call @dflash_q4k_deq16(%q1, %c0, %sev, %bev) : (vector<4xi32>, index, vector<16xf16>, vector<16xf16>) -> (vector<16xf16>)
+  %w2 = func.call @dflash_q4k_deq16(%q0, %c1, %sov, %bov) : (vector<4xi32>, index, vector<16xf16>, vector<16xf16>) -> (vector<16xf16>)
+  %w3 = func.call @dflash_q4k_deq16(%q1, %c1, %sov, %bov) : (vector<4xi32>, index, vector<16xf16>, vector<16xf16>) -> (vector<16xf16>)
+  func.return %w0, %w1, %w2, %w3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+}
+
+func.def inline @dflash_q4k_wmma4(%xv: view<64x72xf16>, %xr: index, %w0: vector<16xf16>, %w1: vector<16xf16>, %w2: vector<16xf16>, %w3: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %a0 = func.call @dflash_q4k_wmma(%xv, %xr, %c0, %w0, %acc) : (view<64x72xf16>, index, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+  %a1 = func.call @dflash_q4k_wmma(%xv, %xr, %c16, %w1, %a0) : (view<64x72xf16>, index, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+  %a2 = func.call @dflash_q4k_wmma(%xv, %xr, %c32, %w2, %a1) : (view<64x72xf16>, index, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+  %a3 = func.call @dflash_q4k_wmma(%xv, %xr, %c48, %w3, %a2) : (view<64x72xf16>, index, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+  func.return %a3 : vector<8xf32>
+}
+
+func.def inline @dflash_q4k_store8(%cap: index, %outputs: index, %ov: view<[%cap]x[%outputs]xbf16>, %m_off: index, %end: index, %col: index, %acc: vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+    %row = index.add %m_off, %ri : index
+    %ok = index.cmp ult, %row, %end : index
+    scf.if %ok {
+      %row_b = index.assume %row [ge(%row, 0), lt(%row, %cap)] : index
+      %v = vector.extract %acc[%ri] : vector<8xf32> -> f32
+      %bf = scalar.fptrunc %v : f32 to bf16
+      view.store %bf, %ov[%row_b, %col] : bf16, view<[%cap]x[%outputs]xbf16>
+    }
+  }
+  func.return
+}
+
+// Dense Q4_K WMMA projection [end, inputs] bf16 x [outputs, inputs] Q4_K -> [end, outputs] bf16
+kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %outputs: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %groups = index.div %outputs, %c32 : index
+  %enabled = index.min %live_rows, %c1 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%capacity_arg: index, %inputs_arg: index, %outputs_arg: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %inputs_arg [range(%inputs_arg, 256, 12800), multiple_of(%inputs_arg, 256)] : index
+  %outputs = index.assume %outputs_arg [range(%outputs_arg, 256, 7680), multiple_of(%outputs_arg, 32)] : index
+  %end = func.call @flash_next_token_count(%epoch, %cap) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index %c16 = index.constant 16 : index %c24 = index.constant 24 : index %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index %c48 = index.constant 48 : index %c56 = index.constant 56 : index %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset %b16 = index.constant 16 : offset %b144 = index.constant 144 : offset %lds_b = index.constant 9216 : offset
+  %x_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %xv = buffer.view %x_lds[%o0] : buffer -> view<64x72xf16>
+  %iv = buffer.view %input[%o0] : buffer -> view<[%cap]x[%inputs]xbf16>
+  %ov = buffer.view %output[%o0] : buffer -> view<[%cap]x[%outputs]xbf16>
+  %wg = kernel.workgroup.id<x> : index
+  %lane_raw = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
+  %col_raw = index.madd %wg, %c32, %lane : index
+  %col = index.assume %col_raw [ge(%col_raw, 0), lt(%col_raw, %outputs)] : index
+  %sbs = index.div %inputs, %c256 : index
+  %row_bytes = index.scale %sbs, %b144 : index, offset -> offset
+  %w_orig = index.scale %col, %row_bytes : index, offset -> offset
+  %lid = index.rem %lane, %c16 : index
+  %xr0 = index.div %lid, %c2 : index
+  %xr1 = index.add %xr0, %c8 : index
+  %xr2 = index.add %xr0, %c16 : index
+  %xr3 = index.add %xr0, %c24 : index
+  %xr4 = index.add %xr0, %c32 : index
+  %xr5 = index.add %xr0, %c40 : index
+  %xr6 = index.add %xr0, %c48 : index
+  %xr7 = index.add %xr0, %c56 : index
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  scf.for %m_base = [%c0 to %end step %c64] {
+    %rem = index.sub %end, %m_base : index
+    %chunk_live = index.min %rem, %c64 : index
+    %is_le16 = index.cmp ule, %chunk_live, %c16 : index
+    scf.if %is_le16 {
+      %a0, %a1 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %rel = index.scale %sb, %b144 : index, offset -> offset
+        %bo = index.add %w_orig, %rel : offset
+        %hv = buffer.view %weight[%bo] : buffer -> view<4xi32>
+        %hdr = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+        %qs_base = index.add %bo, %b16 : offset
+        %k_sb = index.mul %sb, %c256 : index
+        %r0, %r1 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+          %k_pg_off = index.mul %pg, %c64 : index
+          %k_pg = index.add %k_sb, %k_pg_off : index
+          func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c16, %k_pg, %lane, %c4, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %w0, %w1, %w2, %w3 = func.call @dflash_q4k_pg_deq4(%weight, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+          %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+          %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+          scf.yield %na0, %na1 : vector<8xf32>, vector<8xf32>
+        }
+        scf.yield %r0, %r1 : vector<8xf32>, vector<8xf32>
+      }
+      func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m_base, %end, %col, %a0) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+      %m1 = index.add %m_base, %c8 : index
+      func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m1, %end, %col, %a1) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+    } else {
+      %is_le32 = index.cmp ule, %chunk_live, %c32 : index
+      scf.if %is_le32 {
+        %a0, %a1, %a2, %a3 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>, %sa2 = %z8 : vector<8xf32>, %sa3 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+          %rel = index.scale %sb, %b144 : index, offset -> offset
+          %bo = index.add %w_orig, %rel : offset
+          %hv = buffer.view %weight[%bo] : buffer -> view<4xi32>
+          %hdr = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+          %qs_base = index.add %bo, %b16 : offset
+          %k_sb = index.mul %sb, %c256 : index
+          %r0, %r1, %r2, %r3 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>, %pa2 = %sa2 : vector<8xf32>, %pa3 = %sa3 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+            %k_pg_off = index.mul %pg, %c64 : index
+            %k_pg = index.add %k_sb, %k_pg_off : index
+            func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c32, %k_pg, %lane, %c4, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %w0, %w1, %w2, %w3 = func.call @dflash_q4k_pg_deq4(%weight, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+            %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na2 = func.call @dflash_q4k_wmma4(%xv, %xr2, %w0, %w1, %w2, %w3, %pa2) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na3 = func.call @dflash_q4k_wmma4(%xv, %xr3, %w0, %w1, %w2, %w3, %pa3) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            scf.yield %na0, %na1, %na2, %na3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %r0, %r1, %r2, %r3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        }
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m_base, %end, %col, %a0) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m1 = index.add %m_base, %c8 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m1, %end, %col, %a1) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m2 = index.add %m_base, %c16 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m2, %end, %col, %a2) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m3 = index.add %m_base, %c24 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m3, %end, %col, %a3) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+      } else {
+        %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>, %sa2 = %z8 : vector<8xf32>, %sa3 = %z8 : vector<8xf32>, %sa4 = %z8 : vector<8xf32>, %sa5 = %z8 : vector<8xf32>, %sa6 = %z8 : vector<8xf32>, %sa7 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+          %rel = index.scale %sb, %b144 : index, offset -> offset
+          %bo = index.add %w_orig, %rel : offset
+          %hv = buffer.view %weight[%bo] : buffer -> view<4xi32>
+          %hdr = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+          %qs_base = index.add %bo, %b16 : offset
+          %k_sb = index.mul %sb, %c256 : index
+          %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>, %pa2 = %sa2 : vector<8xf32>, %pa3 = %sa3 : vector<8xf32>, %pa4 = %sa4 : vector<8xf32>, %pa5 = %sa5 : vector<8xf32>, %pa6 = %sa6 : vector<8xf32>, %pa7 = %sa7 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+            %k_pg_off = index.mul %pg, %c64 : index
+            %k_pg = index.add %k_sb, %k_pg_off : index
+            func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c64, %k_pg, %lane, %c4, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %w0, %w1, %w2, %w3 = func.call @dflash_q4k_pg_deq4(%weight, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+            %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na2 = func.call @dflash_q4k_wmma4(%xv, %xr2, %w0, %w1, %w2, %w3, %pa2) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na3 = func.call @dflash_q4k_wmma4(%xv, %xr3, %w0, %w1, %w2, %w3, %pa3) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na4 = func.call @dflash_q4k_wmma4(%xv, %xr4, %w0, %w1, %w2, %w3, %pa4) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na5 = func.call @dflash_q4k_wmma4(%xv, %xr5, %w0, %w1, %w2, %w3, %pa5) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na6 = func.call @dflash_q4k_wmma4(%xv, %xr6, %w0, %w1, %w2, %w3, %pa6) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na7 = func.call @dflash_q4k_wmma4(%xv, %xr7, %w0, %w1, %w2, %w3, %pa7) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            scf.yield %na0, %na1, %na2, %na3, %na4, %na5, %na6, %na7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        }
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m_base, %end, %col, %a0) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m1 = index.add %m_base, %c8 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m1, %end, %col, %a1) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m2 = index.add %m_base, %c16 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m2, %end, %col, %a2) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m3 = index.add %m_base, %c24 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m3, %end, %col, %a3) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m4 = index.add %m_base, %c32 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m4, %end, %col, %a4) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m5 = index.add %m_base, %c40 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m5, %end, %col, %a5) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m6 = index.add %m_base, %c48 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m6, %end, %col, %a6) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+        %m7 = index.add %m_base, %c56 : index
+        func.call @dflash_q4k_store8(%cap, %outputs, %ov, %m7, %end, %col, %a7) : (index, index, view<[%cap]x[%outputs]xbf16>, index, index, index, vector<8xf32>)
+      }
+    }
+  }
+  kernel.return
+}
+
+func.def inline @dflash_q4k_up_lds8(%uv: view<64x32xf32>, %g_off: index, %chunk_live: index, %lane: index, %acc: vector<8xf32>) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
+  scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+    %r = index.add %g_off, %ri : index
+    %ok = index.cmp ult, %r, %chunk_live : index
+    scf.if %ok {
+      %rb = index.assume %r [range(%r, 0, 63)] : index
+      %u = vector.extract %acc[%ri] : vector<8xf32> -> f32
+      view.store %u, %uv[%rb, %lane] : f32, view<64x32xf32>
+    }
+  }
+  func.return
+}
+
+func.def inline @dflash_q4k_swiglu_store8(%cap: index, %ov: view<[%cap]x6144xbf16>, %uv: view<64x32xf32>, %m_base: index, %g_off: index, %chunk_live: index, %col: index, %lane: index, %acc: vector<8xf32>) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
+  scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+    %r = index.add %g_off, %ri : index
+    %ok = index.cmp ult, %r, %chunk_live : index
+    scf.if %ok {
+      %rb = index.assume %r [range(%r, 0, 63)] : index
+      %row_raw = index.add %m_base, %r : index
+      %row_b = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %cap)] : index
+      %g = vector.extract %acc[%ri] : vector<8xf32> -> f32
+      %u = view.load %uv[%rb, %lane] : view<64x32xf32> -> f32
+      %sg = scalar.siluf<afn> %g : f32
+      %val = scalar.mulf %sg, %u : f32
+      %bf = scalar.fptrunc %val : f32 to bf16
+      view.store %bf, %ov[%row_b, %col] : bf16, view<[%cap]x6144xbf16>
+    }
+  }
+  func.return
+}
+
+// Fused 2-wave Q4_K WMMA SwiGLU (2048 -> 6144): Wave 0 = gate, Wave 1 = up, sharing 9 KiB x_lds!
+kernel.def target(@dflash_q4k_wave32) @dflash_swiglu_wmma_q4k(%live_rows: index, %outputs: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %groups = index.div %outputs, %c32 : index
+  %enabled = index.min %live_rows, %c1 : index
+  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %w_gate_arg: buffer, %w_up_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %w_gate, %w_up, %output = buffer.assume.noalias %epoch_arg, %input_arg, %w_gate_arg, %w_up_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %cap) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index %c16 = index.constant 16 : index %c24 = index.constant 24 : index %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index %c48 = index.constant 48 : index %c56 = index.constant 56 : index %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index %inputs = index.constant 2048 : index %outputs = index.constant 6144 : index
+  %sbs = index.constant 8 : index
+  %o0 = index.constant 0 : offset %b16 = index.constant 16 : offset %b144 = index.constant 144 : offset %lds_b = index.constant 9216 : offset
+  %x_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %xv = buffer.view %x_lds[%o0] : buffer -> view<64x72xf16>
+  %uv = buffer.view %x_lds[%o0] : buffer -> view<64x32xf32>
+  %iv = buffer.view %input[%o0] : buffer -> view<[%cap]x[%inputs]xbf16>
+  %ov = buffer.view %output[%o0] : buffer -> view<[%cap]x6144xbf16>
+  %wg = kernel.workgroup.id<x> : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 63)] : index
+  %wave = kernel.subgroup.id : index
+  %lane_raw = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
+  %is_up = index.cmp eq, %wave, %c1 : index
+  %is_gt = index.cmp eq, %wave, %c0 : index
+  %col_raw = index.madd %wg, %c32, %lane : index
+  %col = index.assume %col_raw [range(%col_raw, 0, 6143)] : index
+  %row_bytes = index.constant 1152 : offset
+  %w_orig = index.scale %col, %row_bytes : index, offset -> offset
+  %lid = index.rem %lane, %c16 : index
+  %xr0 = index.div %lid, %c2 : index
+  %xr1 = index.add %xr0, %c8 : index
+  %xr2 = index.add %xr0, %c16 : index
+  %xr3 = index.add %xr0, %c24 : index
+  %xr4 = index.add %xr0, %c32 : index
+  %xr5 = index.add %xr0, %c40 : index
+  %xr6 = index.add %xr0, %c48 : index
+  %xr7 = index.add %xr0, %c56 : index
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  scf.for %m_base = [%c0 to %end step %c64] {
+    %rem = index.sub %end, %m_base : index
+    %chunk_live = index.min %rem, %c64 : index
+    %is_le16 = index.cmp ule, %chunk_live, %c16 : index
+    scf.if %is_le16 {
+      %a0, %a1 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %rel = index.scale %sb, %b144 : index, offset -> offset
+        %bo = index.add %w_orig, %rel : offset
+        %qs_base = index.add %bo, %b16 : offset
+        %hdr = scf.if %is_up -> (vector<4xi32>) {
+          %hv = buffer.view %w_up[%bo] : buffer -> view<4xi32>
+          %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+          scf.yield %h : vector<4xi32>
+        } else {
+          %hv = buffer.view %w_gate[%bo] : buffer -> view<4xi32>
+          %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+          scf.yield %h : vector<4xi32>
+        }
+        %k_sb = index.mul %sb, %c256 : index
+        %r0, %r1 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+          %k_pg_off = index.mul %pg, %c64 : index
+          %k_pg = index.add %k_sb, %k_pg_off : index
+          func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c16, %k_pg, %tid, %c8, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          %w0, %w1, %w2, %w3 = scf.if %is_up -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>) {
+            %u0, %u1, %u2, %u3 = func.call @dflash_q4k_pg_deq4(%w_up, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+            scf.yield %u0, %u1, %u2, %u3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+          } else {
+            %g0, %g1, %g2, %g3 = func.call @dflash_q4k_pg_deq4(%w_gate, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+            scf.yield %g0, %g1, %g2, %g3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+          }
+          %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+          %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          scf.yield %na0, %na1 : vector<8xf32>, vector<8xf32>
+        }
+        scf.yield %r0, %r1 : vector<8xf32>, vector<8xf32>
+      }
+      scf.if %is_up {
+        func.call @dflash_q4k_up_lds8(%uv, %c0, %chunk_live, %lane, %a0) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+        func.call @dflash_q4k_up_lds8(%uv, %c8, %chunk_live, %lane, %a1) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.if %is_gt {
+        func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c0, %chunk_live, %col, %lane, %a0) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+        func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c8, %chunk_live, %col, %lane, %a1) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    } else {
+      %is_le32 = index.cmp ule, %chunk_live, %c32 : index
+      scf.if %is_le32 {
+        %a0, %a1, %a2, %a3 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>, %sa2 = %z8 : vector<8xf32>, %sa3 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+          %rel = index.scale %sb, %b144 : index, offset -> offset
+          %bo = index.add %w_orig, %rel : offset
+          %qs_base = index.add %bo, %b16 : offset
+          %hdr = scf.if %is_up -> (vector<4xi32>) {
+            %hv = buffer.view %w_up[%bo] : buffer -> view<4xi32>
+            %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+            scf.yield %h : vector<4xi32>
+          } else {
+            %hv = buffer.view %w_gate[%bo] : buffer -> view<4xi32>
+            %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+            scf.yield %h : vector<4xi32>
+          }
+          %k_sb = index.mul %sb, %c256 : index
+          %r0, %r1, %r2, %r3 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>, %pa2 = %sa2 : vector<8xf32>, %pa3 = %sa3 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+            %k_pg_off = index.mul %pg, %c64 : index
+            %k_pg = index.add %k_sb, %k_pg_off : index
+            func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c32, %k_pg, %tid, %c8, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %w0, %w1, %w2, %w3 = scf.if %is_up -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>) {
+              %u0, %u1, %u2, %u3 = func.call @dflash_q4k_pg_deq4(%w_up, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+              scf.yield %u0, %u1, %u2, %u3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+            } else {
+              %g0, %g1, %g2, %g3 = func.call @dflash_q4k_pg_deq4(%w_gate, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+              scf.yield %g0, %g1, %g2, %g3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+            }
+            %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na2 = func.call @dflash_q4k_wmma4(%xv, %xr2, %w0, %w1, %w2, %w3, %pa2) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na3 = func.call @dflash_q4k_wmma4(%xv, %xr3, %w0, %w1, %w2, %w3, %pa3) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.yield %na0, %na1, %na2, %na3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %r0, %r1, %r2, %r3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        }
+        scf.if %is_up {
+          func.call @dflash_q4k_up_lds8(%uv, %c0, %chunk_live, %lane, %a0) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c8, %chunk_live, %lane, %a1) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c16, %chunk_live, %lane, %a2) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c24, %chunk_live, %lane, %a3) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.if %is_gt {
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c0, %chunk_live, %col, %lane, %a0) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c8, %chunk_live, %col, %lane, %a1) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c16, %chunk_live, %col, %lane, %a2) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c24, %chunk_live, %col, %lane, %a3) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      } else {
+        %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 = scf.for %sb = [%c0 to %sbs step %c1](%sa0 = %z8 : vector<8xf32>, %sa1 = %z8 : vector<8xf32>, %sa2 = %z8 : vector<8xf32>, %sa3 = %z8 : vector<8xf32>, %sa4 = %z8 : vector<8xf32>, %sa5 = %z8 : vector<8xf32>, %sa6 = %z8 : vector<8xf32>, %sa7 = %z8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+          %rel = index.scale %sb, %b144 : index, offset -> offset
+          %bo = index.add %w_orig, %rel : offset
+          %qs_base = index.add %bo, %b16 : offset
+          %hdr = scf.if %is_up -> (vector<4xi32>) {
+            %hv = buffer.view %w_up[%bo] : buffer -> view<4xi32>
+            %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+            scf.yield %h : vector<4xi32>
+          } else {
+            %hv = buffer.view %w_gate[%bo] : buffer -> view<4xi32>
+            %h = vector.load %hv[0] : view<4xi32> -> vector<4xi32>
+            scf.yield %h : vector<4xi32>
+          }
+          %k_sb = index.mul %sb, %c256 : index
+          %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7 = scf.for %pg = [%c0 to %c4 step %c1](%pa0 = %sa0 : vector<8xf32>, %pa1 = %sa1 : vector<8xf32>, %pa2 = %sa2 : vector<8xf32>, %pa3 = %sa3 : vector<8xf32>, %pa4 = %sa4 : vector<8xf32>, %pa5 = %sa5 : vector<8xf32>, %pa6 = %sa6 : vector<8xf32>, %pa7 = %sa7 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+            %k_pg_off = index.mul %pg, %c64 : index
+            %k_pg = index.add %k_sb, %k_pg_off : index
+            func.call @dflash_q4k_load_x_pg(%cap, %inputs, %iv, %m_base, %chunk_live, %c64, %k_pg, %tid, %c8, %xv) : (index, index, view<[%cap]x[%inputs]xbf16>, index, index, index, index, index, index, view<64x72xf16>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %w0, %w1, %w2, %w3 = scf.if %is_up -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>) {
+              %u0, %u1, %u2, %u3 = func.call @dflash_q4k_pg_deq4(%w_up, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+              scf.yield %u0, %u1, %u2, %u3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+            } else {
+              %g0, %g1, %g2, %g3 = func.call @dflash_q4k_pg_deq4(%w_gate, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
+              scf.yield %g0, %g1, %g2, %g3 : vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>
+            }
+            %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na2 = func.call @dflash_q4k_wmma4(%xv, %xr2, %w0, %w1, %w2, %w3, %pa2) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na3 = func.call @dflash_q4k_wmma4(%xv, %xr3, %w0, %w1, %w2, %w3, %pa3) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na4 = func.call @dflash_q4k_wmma4(%xv, %xr4, %w0, %w1, %w2, %w3, %pa4) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na5 = func.call @dflash_q4k_wmma4(%xv, %xr5, %w0, %w1, %w2, %w3, %pa5) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na6 = func.call @dflash_q4k_wmma4(%xv, %xr6, %w0, %w1, %w2, %w3, %pa6) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            %na7 = func.call @dflash_q4k_wmma4(%xv, %xr7, %w0, %w1, %w2, %w3, %pa7) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.yield %na0, %na1, %na2, %na3, %na4, %na5, %na6, %na7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+        }
+        scf.if %is_up {
+          func.call @dflash_q4k_up_lds8(%uv, %c0, %chunk_live, %lane, %a0) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c8, %chunk_live, %lane, %a1) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c16, %chunk_live, %lane, %a2) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c24, %chunk_live, %lane, %a3) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c32, %chunk_live, %lane, %a4) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c40, %chunk_live, %lane, %a5) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c48, %chunk_live, %lane, %a6) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_up_lds8(%uv, %c56, %chunk_live, %lane, %a7) : (view<64x32xf32>, index, index, index, vector<8xf32>)
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.if %is_gt {
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c0, %chunk_live, %col, %lane, %a0) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c8, %chunk_live, %col, %lane, %a1) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c16, %chunk_live, %col, %lane, %a2) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c24, %chunk_live, %col, %lane, %a3) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c32, %chunk_live, %col, %lane, %a4) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c40, %chunk_live, %col, %lane, %a5) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c48, %chunk_live, %col, %lane, %a6) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+          func.call @dflash_q4k_swiglu_store8(%cap, %ov, %uv, %m_base, %c56, %chunk_live, %col, %lane, %a7) : (index, view<[%cap]x6144xbf16>, view<64x32xf32>, index, index, index, index, index, vector<8xf32>)
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      }
+    }
+  }
+  kernel.return
+}
+
+command.def public @dflash_project_q4k(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %use_mat = index.cmp uge, %live_rows, %c16 : index
+  %dot_rows = scf.select %use_mat, %c0, %live_rows : index
+  %mat_rows = scf.select %use_mat, %live_rows, %c0 : index
+  command.concurrent {
+    kernel.launch @dflash_linear_q4k[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_matrix_q4k[%mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

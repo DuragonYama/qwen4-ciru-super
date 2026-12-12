@@ -49,6 +49,8 @@ kernel.def @flash_next_ple_cache_plan() {
   %ids = buffer.view %row_ids[%origin] : buffer -> view<[%requests]xi32>
   %tags = buffer.view %directory[%directory_origin] : buffer -> view<[%capacity]xi64>
   %indices = buffer.view %mapping[%mapping_origin] : buffer -> view<[%requests]xi32>
+  %transfer_count = buffer.view %transfers[%origin] : buffer -> view<1xi64>
+  %one64 = scalar.constant 1 : i64
   %transfer_bytes, %record_origin = func.call pure @flash_next_ple_request_layout(%packet) : (index) -> (offset, offset)
   %records = buffer.view %transfers[%record_origin] : buffer -> view<[%requests]x8xi64>
   %group = kernel.workgroup.id<x> : index
@@ -66,16 +68,20 @@ kernel.def @flash_next_ple_cache_plan() {
     %slot_word = index.cast %slot : index to i32
     %owner_bit = scf.select %read, %fill_bit, %zero32 : i32
     %mapping_word = scalar.ori %slot_word, %owner_bit : i32
-    %slot_wide = index.cast %slot : index to i64
-    %source_offset = scalar.muli %row, %row_bytes : i64
-    %destination_offset = scalar.muli %slot_wide, %row_bytes : i64
-    %length = scf.select %read, %row_bytes, %zero64 : i64
     view.store %mapping_word, %indices[%request] : i32, view<[%requests]xi32>
-    // Both binding indices and the linear form are zero. Their upper fields
-    // remain zero because these exact row offsets fit in the low 48 bits.
-    view.store %source_offset, %records[%request, 0] : i64, view<[%requests]x8xi64>
-    view.store %destination_offset, %records[%request, 1] : i64, view<[%requests]x8xi64>
-    view.store %length, %records[%request, 2] : i64, view<[%requests]x8xi64>
+    scf.if %read {
+      %slot_wide = index.cast %slot : index to i64
+      %source_offset = scalar.muli %row, %row_bytes : i64
+      %destination_offset = scalar.muli %slot_wide, %row_bytes : i64
+      %rec_idx64 = view.atomic.rmw<addi> %one64, %transfer_count[0] {ordering = relaxed, scope = device} : i64, view<1xi64> -> i64
+      %rec_idx_raw = index.cast %rec_idx64 : i64 to index
+      %rec_idx = index.assume %rec_idx_raw [ge(%rec_idx_raw, 0), lt(%rec_idx_raw, %requests)] : index
+      // Both binding indices and the linear form are zero. Their upper fields
+      // remain zero because these exact row offsets fit in the low 48 bits.
+      view.store %source_offset, %records[%rec_idx, 0] : i64, view<[%requests]x8xi64>
+      view.store %destination_offset, %records[%rec_idx, 1] : i64, view<[%requests]x8xi64>
+      view.store %row_bytes, %records[%rec_idx, 2] : i64, view<[%requests]x8xi64>
+    }
   }
   kernel.return
 }
@@ -161,7 +167,8 @@ kernel.def @flash_next_ple_cache_begin() {
     %active_word = index.cast %active : index to i64
     %origin = index.constant 0 : offset
     %transfer_count = buffer.view %transfers[%origin] : buffer -> view<1xi64>
-    view.store %active_word, %transfer_count[0] : i64, view<1xi64>
+    %zero_count = scalar.constant 0 : i64
+    view.store %zero_count, %transfer_count[0] : i64, view<1xi64>
     view.store %active_word, %header[0] : i64, view<2xi64>
     view.store %generation, %header[1] : i64, view<2xi64>
   }

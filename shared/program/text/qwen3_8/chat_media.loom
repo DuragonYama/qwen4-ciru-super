@@ -140,10 +140,16 @@ func.def public @qwen38_chat_media_content(%content: buffer, %parts: buffer, %fr
       %video = scalar.cmpi eq, %kind, %video_kind : i32
       %first32 = view.load %records[%i, 3] : view<[%part_extent]x6xi32> -> i32
       %count32 = view.load %records[%i, 4] : view<[%part_extent]x6xi32> -> i32
+      %detail32 = view.load %records[%i, 5] : view<[%part_extent]x6xi32> -> i32
+      %low_detail_kind = scalar.constant 1 : i32
+      %is_low_detail = scalar.cmpi eq, %detail32, %low_detail_kind : i32
+      %low_token_cap = scalar.constant 256 : i32
+      %capped_low_tokens = scalar.minui %maximum_tokens, %low_token_cap : i32
+      %effective_max_tokens = scf.select %is_low_detail, %capped_low_tokens, %maximum_tokens : i32
       %first = index.cast %first32 : i32 to index
       %count = index.cast %count32 : i32 to index
       %end = index.add %first, %count : index
-      %width, %height = func.call @media_geometry(%frames, %first, %count, %video, %maximum_tokens) : (buffer, index, index, i1, i32) -> (i32, i32)
+      %width, %height = func.call @media_geometry(%frames, %first, %count, %video, %effective_max_tokens) : (buffer, index, index, i1, i32) -> (i32, i32)
       %pixels = scalar.muli %width, %height : i32
       %features = scalar.divui %pixels, %token_pixels : i32
       %feature_extent = index.cast %features : i32 to index

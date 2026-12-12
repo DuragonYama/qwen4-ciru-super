@@ -4274,7 +4274,8 @@ kernel.def target(@g4g3_w32) @g4_moe_gate_up_prefill_f16_h256(%active_rows: inde
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index %c127 = index.constant 127 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
   %cap = config.get @flash_next.token_count : index
-  %routes = index.mul %cap, %c8 : index
+  %rows = index.min %active_rows, %cap : index
+  %routes = index.mul %rows, %c8 : index
   %r127 = index.add %routes, %c127 : index %full = index.div %r127, %c128 : index
   %upper = index.add %c256, %full : index
   %lt = index.cmp ult, %routes, %upper : index %mrecs = scf.select %lt, %routes, %upper : index
@@ -4500,7 +4501,8 @@ kernel.def target(@g4g3_w32) @g3_moe_gate_up_prefill_f16_h256(%active_rows: inde
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index %c127 = index.constant 127 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
   %cap = config.get @flash_next.token_count : index
-  %routes = index.mul %cap, %c8 : index
+  %rows = index.min %active_rows, %cap : index
+  %routes = index.mul %rows, %c8 : index
   %r127 = index.add %routes, %c127 : index %full = index.div %r127, %c128 : index
   %upper = index.add %c256, %full : index
   %lt = index.cmp ult, %routes, %upper : index %mrecs = scf.select %lt, %routes, %upper : index
@@ -4726,7 +4728,8 @@ kernel.def target(@g4g3_w32) @g4_moe_down_prefill_f16(%active_rows: index) {
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
   %c127 = index.constant 127 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
   %cap = config.get @flash_next.token_count : index
-  %routes = index.mul %cap, %c8 : index
+  %rows = index.min %active_rows, %cap : index
+  %routes = index.mul %rows, %c8 : index
   %r127 = index.add %routes, %c127 : index %full = index.div %r127, %c128 : index
   %upper = index.add %c256, %full : index
   %lt = index.cmp ult, %routes, %upper : index %mrecs = scf.select %lt, %routes, %upper : index
@@ -4903,7 +4906,8 @@ kernel.def target(@g4g3_w32) @g3_moe_down_prefill_f16(%active_rows: index) {
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
   %c127 = index.constant 127 : index %c128 = index.constant 128 : index %c256 = index.constant 256 : index
   %cap = config.get @flash_next.token_count : index
-  %routes = index.mul %cap, %c8 : index
+  %rows = index.min %active_rows, %cap : index
+  %routes = index.mul %rows, %c8 : index
   %r127 = index.add %routes, %c127 : index %full = index.div %r127, %c128 : index
   %upper = index.add %c256, %full : index
   %lt = index.cmp ult, %routes, %upper : index %mrecs = scf.select %lt, %routes, %upper : index

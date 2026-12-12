@@ -1014,8 +1014,8 @@ kernel.def target(@dflash_wave32) @dflash_extract_masked(%live_masked: index) {
   %workers = func.call pure @flash_next_token_workers(%live_masked, %c1, %units) : (index, index, index) -> (index)
   %groups = index.max %workers, %c1 : index
   kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%block_epoch_arg: buffer, %normed_arg: buffer, %masked_epoch_arg: buffer, %masked_arg: buffer) {
-  %block_epoch, %normed, %masked_epoch, %masked = buffer.assume.noalias %block_epoch_arg, %normed_arg, %masked_epoch_arg, %masked_arg : buffer, buffer, buffer, buffer
+} launch(%block_epoch_arg: buffer, %head_meta_arg: buffer, %normed_arg: buffer, %masked_epoch_arg: buffer, %masked_arg: buffer) {
+  %block_epoch, %head_meta, %normed, %masked_epoch, %masked = buffer.assume.noalias %block_epoch_arg, %head_meta_arg, %normed_arg, %masked_epoch_arg, %masked_arg : buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -1026,13 +1026,16 @@ kernel.def target(@dflash_wave32) @dflash_extract_masked(%live_masked: index) {
   %max_masked = index.mul %max_spans, %c15 : index
   %origin = index.constant 0 : offset
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
+  %hmeta = buffer.view %head_meta[%origin] : buffer -> view<3xi32>
   %spans_word = view.load %bheader[1] : view<3xi32> -> i32
   %bsize_word = view.load %bheader[2] : view<3xi32> -> i32
+  %mper_word = view.load %hmeta[2] : view<3xi32> -> i32
   %spans_val = index.cast %spans_word : i32 to index
   %spans = index.assume %spans_val [range(%spans_val, 0, %max_spans)] : index
   %bsize_val = index.cast %bsize_word : i32 to index
   %bsize = index.assume %bsize_val [range(%bsize_val, 8, 16)] : index
-  %m_per = index.sub %bsize, %c1 : index
+  %mper_val = index.cast %mper_word : i32 to index
+  %m_per = index.assume %mper_val [range(%mper_val, 1, 15)] : index
   %total = index.mul %spans, %m_per : index
   %first = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index

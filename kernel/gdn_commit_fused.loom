@@ -356,139 +356,138 @@ kernel.def target(@gdn_commit_wave32) @gdn_commit_fused() {
           func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
         }
       } else {
-        // General multi-chunk path (span_len > 4): 2 passes x 64 cols, chunk-by-chunk exact!
-        scf.for %chunk = [%begin to %end step %c8] {
-          %remaining = index.sub %end, %chunk : index
-          %count = index.min %remaining, %c8 : index
-          %first_chunk = index.cmp eq, %chunk, %begin : index
-          %from_history = scalar.andi %first_chunk, %retained : i1
-          scf.if %is_hist_wave {
-            scf.if %is_query {
-              %qh0, %qh1, %qh2 = scf.if %first_chunk -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                %i0, %i1, %i2 = scf.if %from_history -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                  %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  scf.yield %s0, %s1, %s2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-                } else {
-                  scf.yield %c0v4bf, %c0v4bf, %c0v4bf : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+        // Multi-chunk path (span_len > 8): state stays in registers per pass across ALL chunks
+        // (1x state load + 1x state store instead of ceil(span_len/8)x; scalar ci=0..3 conv keeps <=96 VGPRs = 100% occ, 0.000-ULP!).
+        %c0bf = scalar.constant 0.0 : bf16
+        scf.for %pass = [%c0 to %c2 step %c1] {
+          %col = index.madd %pass, %c64, %col0 : index
+          %is_p0 = index.cmp eq, %pass, %c0 : index
+          %init_st = scf.if %retained -> (vector<32xf32>) {
+            %ld = vector.load %state_view[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
+            scf.yield %ld : vector<32xf32>
+          } else {
+            scf.yield %c0v32 : vector<32xf32>
+          }
+          %fin_st = scf.for %chunk = [%begin to %end step %c8](%old_st = %init_st : vector<32xf32>) -> (vector<32xf32>) {
+            %remaining = index.sub %end, %chunk : index
+            %count = index.min %remaining, %c8 : index
+            %first_chunk = index.cmp eq, %chunk, %begin : index
+            %from_history = scalar.andi %first_chunk, %retained : i1
+            scf.if %is_hist_wave {
+              scf.if %is_query {
+                scf.if %is_p0 {
+                  %qh0, %qh1, %qh2 = scf.if %first_chunk -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                    %i0, %i1, %i2 = scf.if %from_history -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                      %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      scf.yield %s0, %s1, %s2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                    } else {
+                      scf.yield %c0v4bf, %c0v4bf, %c0v4bf : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                    }
+                    scf.yield %i0, %i1, %i2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  } else {
+                    %k0 = vector.load %window_plane[%c0, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    %k1 = vector.load %window_plane[%c0, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    %k2 = vector.load %window_plane[%c0, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    scf.yield %k0, %k1, %k2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  }
+                  %qo0, %qo1, %qo2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %qh0 : vector<4xbf16>, %h1 = %qh1 : vector<4xbf16>, %h2 = %qh2 : vector<4xbf16>) -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                    %chunk_tok = index.add %chunk, %ordinal : index
+                    %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
+                    %cur = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
+                    scf.yield %h1, %h2, %cur : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  }
+                  vector.store %qo0, %window_plane[%c0, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
+                  vector.store %qo1, %window_plane[%c0, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
+                  vector.store %qo2, %window_plane[%c0, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
                 }
-                scf.yield %i0, %i1, %i2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
               } else {
-                %k0 = vector.load %window_plane[%c0, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k1 = vector.load %window_plane[%c0, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k2 = vector.load %window_plane[%c0, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                scf.yield %k0, %k1, %k2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-              }
-              %qo0, %qo1, %qo2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %qh0 : vector<4xbf16>, %h1 = %qh1 : vector<4xbf16>, %h2 = %qh2 : vector<4xbf16>) -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                %chunk_tok = index.add %chunk, %ordinal : index
-                %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
-                %cur = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
-                scf.yield %h1, %h2, %cur : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-              }
-              vector.store %qo0, %window_plane[%c0, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %qo1, %window_plane[%c0, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %qo2, %window_plane[%c0, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-            } else {
-              %ih0, %ih1, %ih2 = scf.if %first_chunk -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                %i0, %i1, %i2 = scf.if %from_history -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                  %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %e0 = vector.extf %s0 : vector<4xbf16> to vector<4xf32>
-                  %e1 = vector.extf %s1 : vector<4xbf16> to vector<4xf32>
-                  %e2 = vector.extf %s2 : vector<4xbf16> to vector<4xf32>
-                  scf.yield %e0, %e1, %e2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-                } else {
-                  scf.yield %c0v4, %c0v4, %c0v4 : vector<4xf32>, vector<4xf32>, vector<4xf32>
+                scf.for %ci = [%c0 to %c4 step %c1] {
+                  %lch_i = index.add %lane_channel, %ci : index
+                  %ch_i = index.add %channel, %ci : index
+                  %ih0, %ih1, %ih2 = scf.if %first_chunk -> (bf16, bf16, bf16) {
+                    %i0, %i1, %i2 = scf.if %from_history -> (bf16, bf16, bf16) {
+                      %s0 = view.load %history_view[%c0, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      %s1 = view.load %history_view[%c1, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      %s2 = view.load %history_view[%c2, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      scf.yield %s0, %s1, %s2 : bf16, bf16, bf16
+                    } else {
+                      scf.yield %c0bf, %c0bf, %c0bf : bf16, bf16, bf16
+                    }
+                    scf.yield %i0, %i1, %i2 : bf16, bf16, bf16
+                  } else {
+                    %k0 = view.load %window_plane[%bounded_wave, %c0, %lch_i] : view<3x3x128xbf16> -> bf16
+                    %k1 = view.load %window_plane[%bounded_wave, %c1, %lch_i] : view<3x3x128xbf16> -> bf16
+                    %k2 = view.load %window_plane[%bounded_wave, %c2, %lch_i] : view<3x3x128xbf16> -> bf16
+                    scf.yield %k0, %k1, %k2 : bf16, bf16, bf16
+                  }
+                  %cw_j = vector.load %conv_weight_view[%ch_i, %c0] : view<[%qkv_width]x4xf32> -> vector<4xf32>
+                  %tw0 = vector.extract %cw_j[0] : vector<4xf32> -> f32
+                  %tw1 = vector.extract %cw_j[1] : vector<4xf32> -> f32
+                  %tw2 = vector.extract %cw_j[2] : vector<4xf32> -> f32
+                  %tw3 = vector.extract %cw_j[3] : vector<4xf32> -> f32
+                  %o0, %o1, %o2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %ih0 : bf16, %h1 = %ih1 : bf16, %h2 = %ih2 : bf16) -> (bf16, bf16, bf16) {
+                    %chunk_tok = index.add %chunk, %ordinal : index
+                    %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
+                    %cur_bf = view.load %qkv_view[%tok, %ch_i] : view<[%capacity]x[%qkv_width]xbf16> -> bf16
+                    %fh0 = scalar.extf %h0 : bf16 to f32
+                    %fh1 = scalar.extf %h1 : bf16 to f32
+                    %fh2 = scalar.extf %h2 : bf16 to f32
+                    %fh3 = scalar.extf %cur_bf : bf16 to f32
+                    %p0 = scalar.mulf %fh0, %tw0 : f32
+                    %p1 = scalar.fmaf %fh1, %tw1, %p0 : f32
+                    %p2 = scalar.fmaf %fh2, %tw2, %p1 : f32
+                    %sm = scalar.fmaf %fh3, %tw3, %p2 : f32
+                    %ac = scalar.siluf<afn> %sm : f32
+                    %pk = scalar.fptrunc %ac : f32 to bf16
+                    view.store %pk, %conv_plane[%conv_slot, %ordinal, %lch_i] : bf16, view<2x8x128xbf16>
+                    scf.yield %h1, %h2, %cur_bf : bf16, bf16, bf16
+                  }
+                  view.store %o0, %window_plane[%bounded_wave, %c0, %lch_i] : bf16, view<3x3x128xbf16>
+                  view.store %o1, %window_plane[%bounded_wave, %c1, %lch_i] : bf16, view<3x3x128xbf16>
+                  view.store %o2, %window_plane[%bounded_wave, %c2, %lch_i] : bf16, view<3x3x128xbf16>
                 }
-                scf.yield %i0, %i1, %i2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-              } else {
-                %k0 = vector.load %window_plane[%bounded_wave, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k1 = vector.load %window_plane[%bounded_wave, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k2 = vector.load %window_plane[%bounded_wave, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %w0 = vector.extf %k0 : vector<4xbf16> to vector<4xf32>
-                %w1 = vector.extf %k1 : vector<4xbf16> to vector<4xf32>
-                %w2 = vector.extf %k2 : vector<4xbf16> to vector<4xf32>
-                scf.yield %w0, %w1, %w2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-              }
-              %conv_weights = vector.load %conv_weight_view[%channel, %c0] : view<[%qkv_width]x4xf32> -> vector<4x4xf32>
-              %taps = vector.transpose<[1, 0]> %conv_weights : vector<4x4xf32> -> vector<4x4xf32>
-              %w0 = vector.extract %taps[0] : vector<4x4xf32> -> vector<4xf32>
-              %w1 = vector.extract %taps[1] : vector<4x4xf32> -> vector<4xf32>
-              %w2 = vector.extract %taps[2] : vector<4x4xf32> -> vector<4xf32>
-              %w3 = vector.extract %taps[3] : vector<4x4xf32> -> vector<4xf32>
-              %out0, %out1, %out2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %ih0 : vector<4xf32>, %h1 = %ih1 : vector<4xf32>, %h2 = %ih2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                %chunk_tok = index.add %chunk, %ordinal : index
-                %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
-                %st = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
-                %cur = vector.extf %st : vector<4xbf16> to vector<4xf32>
-                %p0 = vector.mulf %h0, %w0 : vector<4xf32>
-                %s1 = vector.fmaf %h1, %w1, %p0 : vector<4xf32>
-                %s2 = vector.fmaf %h2, %w2, %s1 : vector<4xf32>
-                %sm = vector.fmaf %cur, %w3, %s2 : vector<4xf32>
-                %ac = vector.siluf<afn> %sm : vector<4xf32>
-                %pk = vector.fptrunc %ac : vector<4xf32> to vector<4xbf16>
-                vector.store %pk, %conv_plane[%conv_slot, %ordinal, %lane_channel] : vector<4xbf16>, view<2x8x128xbf16>
                 scf.if %is_key {
-                  %pu = vector.extf %pk : vector<4xbf16> to vector<4xf32>
-                  %sq = vector.mulf %pu, %pu : vector<4xf32>
-                  %pa = vector.reduce<addf> %sq, %c0_f : vector<4xf32>, f32
-                  %ls = kernel.subgroup.reduce<addf> %pa : f32
-                  scf.if %leader {
-                    %bi = scalar.addf %ls, %epsilon : f32
-                    %iv = scalar.rsqrtf<afn> %bi : f32
-                    view.store %iv, %scalars[%c0, %ordinal] : f32, view<4x8xf32>
+                  scf.for %ordinal = [%c0 to %count step %c1] {
+                    %pk4 = vector.load %conv_plane[%c0, %ordinal, %lane_channel] : view<2x8x128xbf16> -> vector<4xbf16>
+                    %pu = vector.extf %pk4 : vector<4xbf16> to vector<4xf32>
+                    %sq = vector.mulf %pu, %pu : vector<4xf32>
+                    %pa = vector.reduce<addf> %sq, %c0_f : vector<4xf32>, f32
+                    %ls = kernel.subgroup.reduce<addf> %pa : f32
+                    scf.if %leader {
+                      %bi = scalar.addf %ls, %epsilon : f32
+                      %iv = scalar.rsqrtf<afn> %bi : f32
+                      view.store %iv, %scalars[%c0, %ordinal] : f32, view<4x8xf32>
+                    }
                   }
                 }
-                scf.yield %h1, %h2, %cur : vector<4xf32>, vector<4xf32>, vector<4xf32>
               }
-              %win0 = vector.fptrunc %out0 : vector<4xf32> to vector<4xbf16>
-              %win1 = vector.fptrunc %out1 : vector<4xf32> to vector<4xbf16>
-              %win2 = vector.fptrunc %out2 : vector<4xf32> to vector<4xbf16>
-              vector.store %win0, %window_plane[%bounded_wave, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %win1, %window_plane[%bounded_wave, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %win2, %window_plane[%bounded_wave, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
             }
-          }
-          scf.if %loads_ab {
-            %ord_ok = index.cmp ult, %lane, %count : index
-            scf.if %ord_ok {
-              %ord = index.assume %lane [range(%lane, 0, 7)] : index
-              %tok_raw = index.add %chunk, %ord : index
-              %tok = index.assume %tok_raw [lt(%tok_raw, %end)] : index
-              %stored_a = view.load %a_view[%head] : view<[%v_heads]xf32> -> f32
-              %stored_bias = view.load %bias_view[%head] : view<[%v_heads]xf32> -> f32
-              %av = view.load %alpha_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
-              %biased_ab = scalar.addf %av, %stored_bias : f32
-              %pos_ab = scalar.softplusf<afn> %biased_ab : f32
-              %log_d_ab = scalar.mulf %pos_ab, %stored_a : f32
-              %decay_ab = func.call @flash_next_gdn_decay(%log_d_ab) : (f32) -> (f32)
-              %bv = view.load %beta_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
-              %neg_b_ab = scalar.negf %bv : f32
-              %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
-              %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
-              %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
-              view.store %decay_ab, %scalars[%c1, %ord] : f32, view<4x8xf32>
-              view.store %bgate_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
-            }
-          }
-          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-          scf.for %pass = [%c0 to %c2 step %c1] {
-            %col = index.madd %pass, %c64, %col0 : index
-            %init_st = scf.if %first_chunk -> (vector<32xf32>) {
-              %i_st = scf.if %retained -> (vector<32xf32>) {
-                %ld = vector.load %state_view[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
-                scf.yield %ld : vector<32xf32>
-              } else {
-                scf.yield %c0v32 : vector<32xf32>
+            scf.if %loads_ab {
+              %ord_ok = index.cmp ult, %lane, %count : index
+              scf.if %ord_ok {
+                %ord = index.assume %lane [range(%lane, 0, 7)] : index
+                %tok_raw = index.add %chunk, %ord : index
+                %tok = index.assume %tok_raw [lt(%tok_raw, %end)] : index
+                %stored_a = view.load %a_view[%head] : view<[%v_heads]xf32> -> f32
+                %stored_bias = view.load %bias_view[%head] : view<[%v_heads]xf32> -> f32
+                %av = view.load %alpha_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
+                %biased_ab = scalar.addf %av, %stored_bias : f32
+                %pos_ab = scalar.softplusf<afn> %biased_ab : f32
+                %log_d_ab = scalar.mulf %pos_ab, %stored_a : f32
+                %decay_ab = func.call @flash_next_gdn_decay(%log_d_ab) : (f32) -> (f32)
+                %bv = view.load %beta_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
+                %neg_b_ab = scalar.negf %bv : f32
+                %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
+                %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
+                %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
+                view.store %decay_ab, %scalars[%c1, %ord] : f32, view<4x8xf32>
+                view.store %bgate_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
               }
-              scf.yield %i_st : vector<32xf32>
-            } else {
-              %ld = vector.load %write_state[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
-              scf.yield %ld : vector<32xf32>
             }
-            %fin_st = scf.for %ordinal = [%c0 to %count step %c1](%old = %init_st : vector<32xf32>) -> (vector<32xf32>) {
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %nx_st = scf.for %ordinal = [%c0 to %count step %c1](%old = %old_st : vector<32xf32>) -> (vector<32xf32>) {
               %ki = view.load %scalars[%c0, %ordinal] : view<4x8xf32> -> f32
               %ks = vector.splat %ki : vector<32xf32>
               %dc = view.load %scalars[%c1, %ordinal] : view<4x8xf32> -> f32
@@ -501,9 +500,10 @@ kernel.def target(@gdn_commit_wave32) @gdn_commit_fused() {
               %nx = template.apply<@gated_delta.commit_128>(%old, %kr, %val, %dc, %bg) : (vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>)
               scf.yield %nx : vector<32xf32>
             }
-            func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.yield %nx_st : vector<32xf32>
           }
-          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
         }
       }
       // All reads of old history are complete; coordinate Q/K history writeback
@@ -801,138 +801,138 @@ kernel.def target(@gdn_commit_wave32) @gdn_commit_fused_5l() {
           func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
         }
       } else {
-        scf.for %chunk = [%begin to %end step %c8] {
-          %remaining = index.sub %end, %chunk : index
-          %count = index.min %remaining, %c8 : index
-          %first_chunk = index.cmp eq, %chunk, %begin : index
-          %from_history = scalar.andi %first_chunk, %retained : i1
-          scf.if %is_hist_wave {
-            scf.if %is_query {
-              %qh0, %qh1, %qh2 = scf.if %first_chunk -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                %i0, %i1, %i2 = scf.if %from_history -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                  %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  scf.yield %s0, %s1, %s2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-                } else {
-                  scf.yield %c0v4bf, %c0v4bf, %c0v4bf : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+        // Multi-chunk path (span_len > 8): state stays in registers per pass across ALL chunks
+        // (1x state load + 1x state store instead of ceil(span_len/8)x; scalar ci=0..3 conv keeps <=96 VGPRs = 100% occ, 0.000-ULP!).
+        %c0bf = scalar.constant 0.0 : bf16
+        scf.for %pass = [%c0 to %c2 step %c1] {
+          %col = index.madd %pass, %c64, %col0 : index
+          %is_p0 = index.cmp eq, %pass, %c0 : index
+          %init_st = scf.if %retained -> (vector<32xf32>) {
+            %ld = vector.load %state_view[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
+            scf.yield %ld : vector<32xf32>
+          } else {
+            scf.yield %c0v32 : vector<32xf32>
+          }
+          %fin_st = scf.for %chunk = [%begin to %end step %c8](%old_st = %init_st : vector<32xf32>) -> (vector<32xf32>) {
+            %remaining = index.sub %end, %chunk : index
+            %count = index.min %remaining, %c8 : index
+            %first_chunk = index.cmp eq, %chunk, %begin : index
+            %from_history = scalar.andi %first_chunk, %retained : i1
+            scf.if %is_hist_wave {
+              scf.if %is_query {
+                scf.if %is_p0 {
+                  %qh0, %qh1, %qh2 = scf.if %first_chunk -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                    %i0, %i1, %i2 = scf.if %from_history -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                      %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
+                      scf.yield %s0, %s1, %s2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                    } else {
+                      scf.yield %c0v4bf, %c0v4bf, %c0v4bf : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                    }
+                    scf.yield %i0, %i1, %i2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  } else {
+                    %k0 = vector.load %window_plane[%c0, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    %k1 = vector.load %window_plane[%c0, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    %k2 = vector.load %window_plane[%c0, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
+                    scf.yield %k0, %k1, %k2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  }
+                  %qo0, %qo1, %qo2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %qh0 : vector<4xbf16>, %h1 = %qh1 : vector<4xbf16>, %h2 = %qh2 : vector<4xbf16>) -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
+                    %chunk_tok = index.add %chunk, %ordinal : index
+                    %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
+                    %cur = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
+                    scf.yield %h1, %h2, %cur : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
+                  }
+                  vector.store %qo0, %window_plane[%c0, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
+                  vector.store %qo1, %window_plane[%c0, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
+                  vector.store %qo2, %window_plane[%c0, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
                 }
-                scf.yield %i0, %i1, %i2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
               } else {
-                %k0 = vector.load %window_plane[%c0, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k1 = vector.load %window_plane[%c0, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k2 = vector.load %window_plane[%c0, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                scf.yield %k0, %k1, %k2 : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-              }
-              %qo0, %qo1, %qo2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %qh0 : vector<4xbf16>, %h1 = %qh1 : vector<4xbf16>, %h2 = %qh2 : vector<4xbf16>) -> (vector<4xbf16>, vector<4xbf16>, vector<4xbf16>) {
-                %chunk_tok = index.add %chunk, %ordinal : index
-                %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
-                %cur = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
-                scf.yield %h1, %h2, %cur : vector<4xbf16>, vector<4xbf16>, vector<4xbf16>
-              }
-              vector.store %qo0, %window_plane[%c0, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %qo1, %window_plane[%c0, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %qo2, %window_plane[%c0, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-            } else {
-              %ih0, %ih1, %ih2 = scf.if %first_chunk -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                %i0, %i1, %i2 = scf.if %from_history -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                  %s0 = vector.load %history_view[%c0, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s1 = vector.load %history_view[%c1, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %s2 = vector.load %history_view[%c2, %channel] : view<3x[%qkv_width]xbf16> -> vector<4xbf16>
-                  %e0 = vector.extf %s0 : vector<4xbf16> to vector<4xf32>
-                  %e1 = vector.extf %s1 : vector<4xbf16> to vector<4xf32>
-                  %e2 = vector.extf %s2 : vector<4xbf16> to vector<4xf32>
-                  scf.yield %e0, %e1, %e2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-                } else {
-                  scf.yield %c0v4, %c0v4, %c0v4 : vector<4xf32>, vector<4xf32>, vector<4xf32>
+                scf.for %ci = [%c0 to %c4 step %c1] {
+                  %lch_i = index.add %lane_channel, %ci : index
+                  %ch_i = index.add %channel, %ci : index
+                  %ih0, %ih1, %ih2 = scf.if %first_chunk -> (bf16, bf16, bf16) {
+                    %i0, %i1, %i2 = scf.if %from_history -> (bf16, bf16, bf16) {
+                      %s0 = view.load %history_view[%c0, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      %s1 = view.load %history_view[%c1, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      %s2 = view.load %history_view[%c2, %ch_i] : view<3x[%qkv_width]xbf16> -> bf16
+                      scf.yield %s0, %s1, %s2 : bf16, bf16, bf16
+                    } else {
+                      scf.yield %c0bf, %c0bf, %c0bf : bf16, bf16, bf16
+                    }
+                    scf.yield %i0, %i1, %i2 : bf16, bf16, bf16
+                  } else {
+                    %k0 = view.load %window_plane[%bounded_wave, %c0, %lch_i] : view<3x3x128xbf16> -> bf16
+                    %k1 = view.load %window_plane[%bounded_wave, %c1, %lch_i] : view<3x3x128xbf16> -> bf16
+                    %k2 = view.load %window_plane[%bounded_wave, %c2, %lch_i] : view<3x3x128xbf16> -> bf16
+                    scf.yield %k0, %k1, %k2 : bf16, bf16, bf16
+                  }
+                  %cw_j = vector.load %conv_weight_view[%ch_i, %c0] : view<[%qkv_width]x4xf32> -> vector<4xf32>
+                  %tw0 = vector.extract %cw_j[0] : vector<4xf32> -> f32
+                  %tw1 = vector.extract %cw_j[1] : vector<4xf32> -> f32
+                  %tw2 = vector.extract %cw_j[2] : vector<4xf32> -> f32
+                  %tw3 = vector.extract %cw_j[3] : vector<4xf32> -> f32
+                  %o0, %o1, %o2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %ih0 : bf16, %h1 = %ih1 : bf16, %h2 = %ih2 : bf16) -> (bf16, bf16, bf16) {
+                    %chunk_tok = index.add %chunk, %ordinal : index
+                    %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
+                    %cur_bf = view.load %qkv_view[%tok, %ch_i] : view<[%capacity]x[%qkv_width]xbf16> -> bf16
+                    %fh0 = scalar.extf %h0 : bf16 to f32
+                    %fh1 = scalar.extf %h1 : bf16 to f32
+                    %fh2 = scalar.extf %h2 : bf16 to f32
+                    %fh3 = scalar.extf %cur_bf : bf16 to f32
+                    %p0 = scalar.mulf %fh0, %tw0 : f32
+                    %p1 = scalar.fmaf %fh1, %tw1, %p0 : f32
+                    %p2 = scalar.fmaf %fh2, %tw2, %p1 : f32
+                    %sm = scalar.fmaf %fh3, %tw3, %p2 : f32
+                    %ac = scalar.siluf<afn> %sm : f32
+                    %pk = scalar.fptrunc %ac : f32 to bf16
+                    view.store %pk, %conv_plane[%conv_slot, %ordinal, %lch_i] : bf16, view<2x8x128xbf16>
+                    scf.yield %h1, %h2, %cur_bf : bf16, bf16, bf16
+                  }
+                  view.store %o0, %window_plane[%bounded_wave, %c0, %lch_i] : bf16, view<3x3x128xbf16>
+                  view.store %o1, %window_plane[%bounded_wave, %c1, %lch_i] : bf16, view<3x3x128xbf16>
+                  view.store %o2, %window_plane[%bounded_wave, %c2, %lch_i] : bf16, view<3x3x128xbf16>
                 }
-                scf.yield %i0, %i1, %i2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-              } else {
-                %k0 = vector.load %window_plane[%bounded_wave, %c0, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k1 = vector.load %window_plane[%bounded_wave, %c1, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %k2 = vector.load %window_plane[%bounded_wave, %c2, %lane_channel] : view<3x3x128xbf16> -> vector<4xbf16>
-                %w0 = vector.extf %k0 : vector<4xbf16> to vector<4xf32>
-                %w1 = vector.extf %k1 : vector<4xbf16> to vector<4xf32>
-                %w2 = vector.extf %k2 : vector<4xbf16> to vector<4xf32>
-                scf.yield %w0, %w1, %w2 : vector<4xf32>, vector<4xf32>, vector<4xf32>
-              }
-              %conv_weights = vector.load %conv_weight_view[%channel, %c0] : view<[%qkv_width]x4xf32> -> vector<4x4xf32>
-              %taps = vector.transpose<[1, 0]> %conv_weights : vector<4x4xf32> -> vector<4x4xf32>
-              %w0 = vector.extract %taps[0] : vector<4x4xf32> -> vector<4xf32>
-              %w1 = vector.extract %taps[1] : vector<4x4xf32> -> vector<4xf32>
-              %w2 = vector.extract %taps[2] : vector<4x4xf32> -> vector<4xf32>
-              %w3 = vector.extract %taps[3] : vector<4x4xf32> -> vector<4xf32>
-              %out0, %out1, %out2 = scf.for %ordinal = [%c0 to %count step %c1](%h0 = %ih0 : vector<4xf32>, %h1 = %ih1 : vector<4xf32>, %h2 = %ih2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-                %chunk_tok = index.add %chunk, %ordinal : index
-                %tok = index.assume %chunk_tok [lt(%chunk_tok, %end)] : index
-                %st = vector.load %qkv_view[%tok, %channel] : view<[%capacity]x[%qkv_width]xbf16> -> vector<4xbf16>
-                %cur = vector.extf %st : vector<4xbf16> to vector<4xf32>
-                %p0 = vector.mulf %h0, %w0 : vector<4xf32>
-                %s1 = vector.fmaf %h1, %w1, %p0 : vector<4xf32>
-                %s2 = vector.fmaf %h2, %w2, %s1 : vector<4xf32>
-                %sm = vector.fmaf %cur, %w3, %s2 : vector<4xf32>
-                %ac = vector.siluf<afn> %sm : vector<4xf32>
-                %pk = vector.fptrunc %ac : vector<4xf32> to vector<4xbf16>
-                vector.store %pk, %conv_plane[%conv_slot, %ordinal, %lane_channel] : vector<4xbf16>, view<2x8x128xbf16>
                 scf.if %is_key {
-                  %pu = vector.extf %pk : vector<4xbf16> to vector<4xf32>
-                  %sq = vector.mulf %pu, %pu : vector<4xf32>
-                  %pa = vector.reduce<addf> %sq, %c0_f : vector<4xf32>, f32
-                  %ls = kernel.subgroup.reduce<addf> %pa : f32
-                  scf.if %leader {
-                    %bi = scalar.addf %ls, %epsilon : f32
-                    %iv = scalar.rsqrtf<afn> %bi : f32
-                    view.store %iv, %scalars[%c0, %ordinal] : f32, view<4x8xf32>
+                  scf.for %ordinal = [%c0 to %count step %c1] {
+                    %pk4 = vector.load %conv_plane[%c0, %ordinal, %lane_channel] : view<2x8x128xbf16> -> vector<4xbf16>
+                    %pu = vector.extf %pk4 : vector<4xbf16> to vector<4xf32>
+                    %sq = vector.mulf %pu, %pu : vector<4xf32>
+                    %pa = vector.reduce<addf> %sq, %c0_f : vector<4xf32>, f32
+                    %ls = kernel.subgroup.reduce<addf> %pa : f32
+                    scf.if %leader {
+                      %bi = scalar.addf %ls, %epsilon : f32
+                      %iv = scalar.rsqrtf<afn> %bi : f32
+                      view.store %iv, %scalars[%c0, %ordinal] : f32, view<4x8xf32>
+                    }
                   }
                 }
-                scf.yield %h1, %h2, %cur : vector<4xf32>, vector<4xf32>, vector<4xf32>
               }
-              %win0 = vector.fptrunc %out0 : vector<4xf32> to vector<4xbf16>
-              %win1 = vector.fptrunc %out1 : vector<4xf32> to vector<4xbf16>
-              %win2 = vector.fptrunc %out2 : vector<4xf32> to vector<4xbf16>
-              vector.store %win0, %window_plane[%bounded_wave, %c0, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %win1, %window_plane[%bounded_wave, %c1, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
-              vector.store %win2, %window_plane[%bounded_wave, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
             }
-          }
-          scf.if %loads_ab {
-            %ord_ok = index.cmp ult, %lane, %count : index
-            scf.if %ord_ok {
-              %ord = index.assume %lane [range(%lane, 0, 7)] : index
-              %tok_raw = index.add %chunk, %ord : index
-              %tok = index.assume %tok_raw [lt(%tok_raw, %end)] : index
-              %stored_a = view.load %a_view[%head] : view<[%v_heads]xf32> -> f32
-              %stored_bias = view.load %bias_view[%head] : view<[%v_heads]xf32> -> f32
-              %av = view.load %alpha_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
-              %biased_ab = scalar.addf %av, %stored_bias : f32
-              %pos_ab = scalar.softplusf<afn> %biased_ab : f32
-              %log_d_ab = scalar.mulf %pos_ab, %stored_a : f32
-              %decay_ab = func.call @flash_next_gdn_decay(%log_d_ab) : (f32) -> (f32)
-              %bv = view.load %beta_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
-              %neg_b_ab = scalar.negf %bv : f32
-              %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
-              %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
-              %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
-              view.store %decay_ab, %scalars[%c1, %ord] : f32, view<4x8xf32>
-              view.store %bgate_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
-            }
-          }
-          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-          scf.for %pass = [%c0 to %c2 step %c1] {
-            %col = index.madd %pass, %c64, %col0 : index
-            %init_st = scf.if %first_chunk -> (vector<32xf32>) {
-              %i_st = scf.if %retained -> (vector<32xf32>) {
-                %ld = vector.load %state_view[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
-                scf.yield %ld : vector<32xf32>
-              } else {
-                scf.yield %c0v32 : vector<32xf32>
+            scf.if %loads_ab {
+              %ord_ok = index.cmp ult, %lane, %count : index
+              scf.if %ord_ok {
+                %ord = index.assume %lane [range(%lane, 0, 7)] : index
+                %tok_raw = index.add %chunk, %ord : index
+                %tok = index.assume %tok_raw [lt(%tok_raw, %end)] : index
+                %stored_a = view.load %a_view[%head] : view<[%v_heads]xf32> -> f32
+                %stored_bias = view.load %bias_view[%head] : view<[%v_heads]xf32> -> f32
+                %av = view.load %alpha_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
+                %biased_ab = scalar.addf %av, %stored_bias : f32
+                %pos_ab = scalar.softplusf<afn> %biased_ab : f32
+                %log_d_ab = scalar.mulf %pos_ab, %stored_a : f32
+                %decay_ab = func.call @flash_next_gdn_decay(%log_d_ab) : (f32) -> (f32)
+                %bv = view.load %beta_view[%tok, %head] : view<[%capacity]x[%v_heads]xf32> -> f32
+                %neg_b_ab = scalar.negf %bv : f32
+                %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
+                %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
+                %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
+                view.store %decay_ab, %scalars[%c1, %ord] : f32, view<4x8xf32>
+                view.store %bgate_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
               }
-              scf.yield %i_st : vector<32xf32>
-            } else {
-              %ld = vector.load %write_state[%head, %col, %key_begin] : view<[%v_heads]x128x128xf32> -> vector<32xf32>
-              scf.yield %ld : vector<32xf32>
             }
-            %fin_st = scf.for %ordinal = [%c0 to %count step %c1](%old = %init_st : vector<32xf32>) -> (vector<32xf32>) {
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            %nx_st = scf.for %ordinal = [%c0 to %count step %c1](%old = %old_st : vector<32xf32>) -> (vector<32xf32>) {
               %ki = view.load %scalars[%c0, %ordinal] : view<4x8xf32> -> f32
               %ks = vector.splat %ki : vector<32xf32>
               %dc = view.load %scalars[%c1, %ordinal] : view<4x8xf32> -> f32
@@ -945,9 +945,10 @@ kernel.def target(@gdn_commit_wave32) @gdn_commit_fused_5l() {
               %nx = template.apply<@gated_delta.commit_128>(%old, %kr, %val, %dc, %bg) : (vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>)
               scf.yield %nx : vector<32xf32>
             }
-            func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+            scf.yield %nx_st : vector<32xf32>
           }
-          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+          func.call @gdn_cf_store_b4(%v_heads, %fin_st, %write_state, %head, %col, %quad_lane) : (index, vector<32xf32>, view<[%v_heads]x128x128xf32>, index, index, index)
         }
       }
       scf.if %first_thread {

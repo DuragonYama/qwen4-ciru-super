@@ -48,6 +48,8 @@ kernel.decl @dflash_swiglu(%max_rows: index) launch(%capacity: index, %epoch: bu
 kernel.decl @dflash_linear_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %inputs: index, %outputs: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @dflash_swiglu_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
+kernel.decl @dflash_swiglu_wmma_q4k(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
+command.decl @dflash_project_q4k(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @dflash_qk_prep(%max_rows: index, %heads_grid: index) launch(%capacity: index, %heads: index, %epoch: buffer, %info: buffer, %in: buffer, %norm: buffer, %out: buffer)
 
@@ -55,9 +57,9 @@ kernel.decl @dflash_attn_lds_split(%live_halves: index) launch(%layer: index, %b
 
 kernel.decl @dflash_attn_lds_combine(%live_tokens: index) launch(%block_epoch: buffer, %pacc: buffer, %pml: buffer, %out: buffer)
 
-kernel.decl @dflash_extract_masked(%live_masked: index) launch(%block_epoch: buffer, %normed: buffer, %masked_epoch: buffer, %masked: buffer)
+kernel.decl @dflash_extract_masked(%live_masked: index) launch(%block_epoch: buffer, %head_meta: buffer, %normed: buffer, %masked_epoch: buffer, %masked: buffer)
 
-kernel.decl @dflash_head_plan() launch(%block_epoch: buffer, %span_meta: buffer, %carry: buffer, %plan: buffer, %head_meta: buffer)
+kernel.decl @dflash_head_plan() launch(%epoch: buffer, %origins: buffer, %block_epoch: buffer, %span_meta: buffer, %carry: buffer, %plan: buffer, %head_meta: buffer)
 
 kernel.decl @g4_h256_q8_pack_cap(%active_rows: index) launch(%row_cap: index, %span_arg: buffer, %in_arg: buffer, %q8_arg: buffer, %sc_arg: buffer)
 
@@ -147,22 +149,23 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %head_plan_stride = index.constant 8 : offset
   %head_plan_bytes = index.scale %max_spans, %head_plan_stride : index, offset -> offset
   %head_plan = buffer.alloca<global> align(16) %head_plan_bytes : buffer
-  %head_meta = buffer.alloca<global> align(16) %word_stride : buffer
+  %head_meta = buffer.alloca<global> align(16) %header_bytes : buffer
   kernel.launch @dflash_prepare_blocks(%draft, %ids, %carry, %block_epoch, %block_ids, %block_info, %span_meta) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @dflash_head_plan(%block_epoch, %span_meta, %carry, %head_plan, %head_meta) : (buffer, buffer, buffer, buffer, buffer)
-  // Single GPU readback of (live_blocks, live_spans, any_full)
+  kernel.launch @dflash_head_plan(%epoch, %origins, %block_epoch, %span_meta, %carry, %head_plan, %head_meta) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  // Single GPU readback of (live_blocks, live_spans, any_full, live_masked)
   %zero_off = index.constant 0 : offset
   %be_v = buffer.view %block_epoch[%zero_off] : buffer -> view<3xi32>
-  %hm_v = buffer.view %head_meta[%zero_off] : buffer -> view<1xi32>
+  %hm_v = buffer.view %head_meta[%zero_off] : buffer -> view<3xi32>
   %live_blocks_i32 = view.load %be_v[0] : view<3xi32> -> i32
   %live_spans_i32 = view.load %be_v[1] : view<3xi32> -> i32
-  %any_full_i32 = view.load %hm_v[0] : view<1xi32> -> i32
+  %any_full_i32 = view.load %hm_v[0] : view<3xi32> -> i32
+  %live_masked_i32 = view.load %hm_v[1] : view<3xi32> -> i32
   %live_blocks_v = index.cast %live_blocks_i32 : i32 to index
   %live_blocks = index.assume %live_blocks_v [range(%live_blocks_v, 0, %max_blocks)] : index
   %live_spans_v = index.cast %live_spans_i32 : i32 to index
   %live_spans = index.assume %live_spans_v [range(%live_spans_v, 0, %max_spans)] : index
-  %live_masked_raw = index.sub %live_blocks, %live_spans : index
-  %live_masked = index.assume %live_masked_raw [range(%live_masked_raw, 0, %max_masked)] : index
+  %live_masked_v = index.cast %live_masked_i32 : i32 to index
+  %live_masked = index.assume %live_masked_v [range(%live_masked_v, 0, %max_masked)] : index
   %live_halves = index.div %live_blocks, %c8 : index
   %c0_i32_p = scalar.constant 0 : i32
   %use_full_head = scalar.cmpi ne, %any_full_i32, %c0_i32_p : i32
@@ -233,10 +236,10 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
     %w_fd = command.parameter %parameters, "blk.{}.ffn_down.weight"[%layer] : view<2048x24x144xi8>
     // Attention sublayer (disjoint Q/K/V and Q/K prep run concurrently)
     kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_an, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
-    kernel.launch @dflash_linear_q4k[%live_blocks, %d_conv](%max_blocks, %d_hid, %d_conv, %block_epoch, %h_norm, %w_acp, %conv_dyn) : [index, index](index, index, index, buffer, buffer, view<512x8x144xi8>, buffer)
+    command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_acp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<512x8x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_acb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
     command.concurrent {
-      kernel.launch @dflash_linear_q4k[%live_blocks, %d_q](%max_blocks, %d_hid, %d_q, %block_epoch, %h_conv, %w_q, %q_bf) : [index, index](index, index, index, buffer, buffer, view<2048x8x144xi8>, buffer)
+      command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_hid, %d_q](%block_epoch, %h_conv, %w_q, %q_bf) : [index, index, index, index](buffer, buffer, view<2048x8x144xi8>, buffer)
       command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_kv](%block_epoch, %h_conv, %w_k, %k_bf) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
       command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_kv](%block_epoch, %h_conv, %w_v, %v_bf) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
     }
@@ -246,15 +249,21 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
     }
     kernel.launch @dflash_attn_lds_split[%live_halves](%layer, %block_epoch, %span_meta, %q_f32, %k_f32, %v_bf, %carry, %pacc, %pml) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     kernel.launch @dflash_attn_lds_combine[%live_blocks](%block_epoch, %pacc, %pml, %attn_out) : [index](buffer, buffer, buffer, buffer)
-    kernel.launch @dflash_linear_q4k[%live_blocks, %d_hid](%max_blocks, %d_q, %d_hid, %block_epoch, %attn_out, %w_o, %o_proj) : [index, index](index, index, index, buffer, buffer, view<2048x8x144xi8>, buffer)
+    command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_q, %d_hid](%block_epoch, %attn_out, %w_o, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x8x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_acb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
     // FFN sublayer: fused Q8_0 gate+up+SwiGLU for <16 rows (M=8 single-stream decode);
     // concurrent WMMA gate+up + SwiGLU for >=16 rows (multi-stream cohorts).
     kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_fn, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
-    kernel.launch @dflash_linear_q4k[%live_blocks, %d_conv](%max_blocks, %d_hid, %d_conv, %block_epoch, %h_norm, %w_fcp, %conv_dyn) : [index, index](index, index, index, buffer, buffer, view<512x8x144xi8>, buffer)
+    command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_fcp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<512x8x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_fcb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
-    kernel.launch @dflash_swiglu_q4k[%live_blocks, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
-    kernel.launch @dflash_linear_q4k[%live_blocks, %d_hid](%max_blocks, %d_ffn, %d_hid, %block_epoch, %ffn_mid, %w_fd, %o_proj) : [index, index](index, index, index, buffer, buffer, view<2048x24x144xi8>, buffer)
+    %use_sw_mat = index.cmp uge, %live_blocks, %c16 : index
+    %sw_dot_rows = scf.select %use_sw_mat, %c0, %live_blocks : index
+    %sw_mat_rows = scf.select %use_sw_mat, %live_blocks, %c0 : index
+    command.concurrent {
+      kernel.launch @dflash_swiglu_q4k[%sw_dot_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
+      kernel.launch @dflash_swiglu_wmma_q4k[%sw_mat_rows, %d_ffn](%max_blocks, %block_epoch, %h_conv, %w_fg, %w_fu, %ffn_mid) : [index, index](index, buffer, buffer, view<6144x8x144xi8>, view<6144x8x144xi8>, buffer)
+    }
+    command.launch @dflash_project_q4k[%live_blocks, %max_blocks, %d_ffn, %d_hid](%block_epoch, %ffn_mid, %w_fd, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x24x144xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
   }
   // 4. Final output_norm + extract masked positions 1..7 + selector_hidden + batched lm_head + top-16 + coupled chain
@@ -271,8 +280,7 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %d_sel = index.constant 256 : index
   %masked = buffer.alloca<global> align(256) %masked_bytes : buffer
   %sel_h = buffer.alloca<global> align(256) %sel_h_bytes : buffer
-  kernel.launch @dflash_extract_masked[%live_masked](%block_epoch, %h_norm, %masked_epoch, %masked) : [index](buffer, buffer, buffer, buffer)
-  kernel.launch @dflash_linear_q4k[%live_masked, %d_sel](%max_masked, %d_hid, %d_sel, %masked_epoch, %masked, %w_sel_h, %sel_h) : [index, index](index, index, index, buffer, buffer, view<256x8x144xi8>, buffer)
+  kernel.launch @dflash_extract_masked[%live_masked](%block_epoch, %head_meta, %h_norm, %masked_epoch, %masked) : [index](buffer, buffer, buffer, buffer, buffer)
   %logit_row_bytes = index.constant 496640 : offset
   %logits_bytes = index.scale %max_masked, %logit_row_bytes : index, offset -> offset
   %top_stride = index.constant 64 : offset
@@ -291,13 +299,18 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %msc_bytes = index.scale %x_rows, %msc_stride : index, offset -> offset
   %masked_q8 = buffer.alloca<global> align(256) %mq8_bytes : buffer
   %masked_sc = buffer.alloca<global> align(256) %msc_bytes : buffer
-  kernel.launch @g4_h256_q8_pack_cap[%live_masked](%max_masked, %masked_epoch, %masked, %masked_q8, %masked_sc) : [index](index, buffer, buffer, buffer, buffer)
   command.concurrent {
-    kernel.launch @g4_head_m32_short[%short_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
-    kernel.launch @g4_head_m32[%full_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+    command.launch @dflash_project_q4k[%live_masked, %max_masked, %d_hid, %d_sel](%masked_epoch, %masked, %w_sel_h, %sel_h) : [index, index, index, index](buffer, buffer, view<256x8x144xi8>, buffer)
+    command.serial {
+      kernel.launch @g4_h256_q8_pack_cap[%live_masked](%max_masked, %masked_epoch, %masked, %masked_q8, %masked_sc) : [index](index, buffer, buffer, buffer, buffer)
+      command.concurrent {
+        kernel.launch @g4_head_m32_short[%short_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        kernel.launch @g4_head_m32[%full_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+      }
+      kernel.launch @dflash_topk16[%live_masked](%epoch, %origins, %masked_epoch, %span_meta, %head_plan, %carry, %logits, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
   }
-  kernel.launch @dflash_topk16[%live_masked](%epoch, %origins, %block_epoch, %span_meta, %head_plan, %carry, %logits, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @dflash_chain_publish[%live_spans](%epoch, %origins, %block_epoch, %span_meta, %top_ids, %top_scores, %sel_h, %w_sel_pred, %w_sel_succ, %target_tokens, %results) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<248320x8x34xi8>, view<248320x8x34xi8>, buffer, buffer)
+  kernel.launch @dflash_chain_publish[%live_spans](%epoch, %origins, %masked_epoch, %span_meta, %top_ids, %top_scores, %sel_h, %w_sel_pred, %w_sel_succ, %target_tokens, %results) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<248320x8x34xi8>, view<248320x8x34xi8>, buffer, buffer)
   kernel.launch @dflash_compact_target(%epoch, %target_tokens) : (buffer, buffer)
   command.return
 }

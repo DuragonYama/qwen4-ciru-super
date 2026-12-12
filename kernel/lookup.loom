@@ -283,7 +283,7 @@ func.def public inline @flash_next_lookup_select_row(%row: index, %lane: index, 
   %live_groups = index.div %rounded_idx, %block : index
   %remaining_groups, %candidate_count, %selected_end = scf.while(%remaining = %live_groups : index, %count = %c0 : index, %selected = %c0 : index) -> (index, index, index) {
     %has_group = index.cmp ugt, %remaining, %c0 : index
-    %has_slot = index.cmp ult, %count, %c16 : index
+    %has_slot = index.cmp ult, %count, %c32 : index
     %continue = scalar.andi %has_group, %has_slot : i1
     scf.condition %continue, %remaining, %count, %selected : i1, index, index, index
   } do(%remaining: index, %count: index, %selected: index) {
@@ -291,7 +291,7 @@ func.def public inline @flash_next_lookup_select_row(%row: index, %lane: index, 
     %initial_summary = view.load %summary[%row, %group] : view<[%rows]x[%groups]xi32> -> i32
     %unused_summary, %word_count, %word_selected = scf.while(%word_mask = %initial_summary : i32, %before_count = %count : index, %before_selected = %selected : index) -> (i32, index, index) {
       %has_word = scalar.cmpi ne, %word_mask, %c0_i32 : i32
-      %has_slot = index.cmp ult, %before_count, %c16 : index
+      %has_slot = index.cmp ult, %before_count, %c32 : index
       %continue = scalar.andi %has_word, %has_slot : i1
       scf.condition %continue, %word_mask, %before_count, %before_selected : i1, i32, index, index
     } do(%word_mask: i32, %before_count: index, %before_selected: index) {
@@ -302,7 +302,7 @@ func.def public inline @flash_next_lookup_select_row(%row: index, %lane: index, 
       %initial_mask = view.load %bits[%row, %word] : view<[%rows]x[%words]xi32> -> i32
       %unused_mask, %after_count, %after_selected = scf.while(%mask = %initial_mask : i32, %position_count = %before_count : index, %position_selected = %before_selected : index) -> (i32, index, index) {
         %has_bit = scalar.cmpi ne, %mask, %c0_i32 : i32
-        %has_slot = index.cmp ult, %position_count, %c16 : index
+        %has_slot = index.cmp ult, %position_count, %c32 : index
         %continue = scalar.andi %has_bit, %has_slot : i1
         scf.condition %continue, %mask, %position_count, %position_selected : i1, i32, index, index
       } do(%mask: i32, %position_count: index, %position_selected: index) {
