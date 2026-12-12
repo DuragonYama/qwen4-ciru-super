@@ -30,6 +30,10 @@ func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch
 
 kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @hc_down_ss_head_m32(%active_rows: index) launch(%capacity: index, %span_arg: buffer, %normalized_arg: buffer, %down_arg: buffer, %lowrank_arg: buffer)
+
+kernel.decl @hc_up_s4_16f_cap(%active_rows: index) launch(%capacity: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
 kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
 
 kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
@@ -933,8 +937,12 @@ command.def @flash_next_head_mix(%live_rows: index, %predictor: index, %rows: in
   }
   %enabled = scalar.constant true : i1
   kernel.launch @hc_normalize[%enabled, %live_rows](%rows, %epoch, %residual, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
-  kernel.launch @hc_down[%live_rows](%rows, %epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<2228224xi8>, buffer)
-  kernel.launch @hc_up_mix[%enabled, %live_rows](%rows, %epoch, %normalized, %lowrank, %up, %hidden) : [i1, index](index, buffer, buffer, buffer, view<2228224xi8>, buffer)
+  scf.if %draft {
+    kernel.launch @hc_down[%live_rows](%rows, %epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<2228224xi8>, buffer)
+  } else {
+    kernel.launch @hc_down_ss_head_m32[%live_rows](%rows, %epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<2228224xi8>, buffer)
+  }
+  kernel.launch @hc_up_s4_16f_cap[%live_rows](%rows, %epoch, %normalized, %lowrank, %up, %hidden) : [index](index, buffer, buffer, buffer, view<2228224xi8>, buffer)
   command.return
 }
 

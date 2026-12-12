@@ -55,17 +55,29 @@ func.def public @prepare_weight(%key: buffer) -> (i64) {
     %is_hc_adi = func.call @has_tensor_suffix(%key, %prefix_length, %hc_adi_suffix) : (buffer, offset, buffer) -> (i1)
     %is_hc_fdi = func.call @has_tensor_suffix(%key, %prefix_length, %hc_fdi_suffix) : (buffer, offset, buffer) -> (i1)
     %is_hc_di = scalar.ori %is_hc_adi, %is_hc_fdi : i1
+    %out_hc_name = buffer.constant utf8("output_hc_down.weight") : buffer
+    %out_hc_len = buffer.length %out_hc_name
+    %out_hc_eq_len = index.cmp eq, %length, %out_hc_len : offset
+    %is_out_hc_down = scf.if %out_hc_eq_len -> (i1) {
+      %cmp_ohc = buffer.compare %key[%origin], %out_hc_name[%origin], %out_hc_len
+      %eq_ohc = scalar.cmpi eq, %cmp_ohc, %c0 : i32
+      scf.yield %eq_ohc : i1
+    } else {
+      %no_ohc = scalar.constant false : i1
+      scf.yield %no_ohc : i1
+    }
     %is_4096_2048 = scalar.ori %is_output, %is_qsa_o : i1
     %is_2048_512 = scalar.ori %is_qsa_k, %is_qsa_v : i1
     // Foundry G4-vperm-Tier (including MTP blk.40!): ALL .attn_qkv_gate/.attn_q/.ssm_out/.attn_output are Wave32-SoA G4;
-    // ONLY attn_k, attn_v, ffn_down_shexp, and hc_*_down_inject remain Q8_0 prepare!
+    // ONLY attn_k, attn_v, ffn_down_shexp, hc_*_down_inject, and output_hc_down remain Q8_0 prepare!
     %false_mtp = scalar.constant false : i1
     %p_a = scalar.andi %false_mtp, %false_mtp : i1
     %p_b = scalar.ori %false_mtp, %is_2048_512 : i1
     %p_ab = scalar.ori %p_a, %p_b : i1
     %p_abc = scalar.ori %p_ab, %is_shdn : i1
     %gdn_projection = scalar.ori %p_abc, %is_hc_di : i1
-    %selected = scalar.andi %is_block, %gdn_projection : i1
+    %selected_blk = scalar.andi %is_block, %gdn_projection : i1
+    %selected = scalar.ori %selected_blk, %is_out_hc_down : i1
     %router_suffix = buffer.constant utf8(".ffn_gate_inp.weight") : buffer
     %shared_suffix = buffer.constant utf8(".ffn_gate_inp_shexp.weight") : buffer
     %is_router = func.call @has_tensor_suffix(%key, %prefix_length, %router_suffix) : (buffer, offset, buffer) -> (i1)
@@ -73,19 +85,22 @@ func.def public @prepare_weight(%key: buffer) -> (i64) {
     %gate_vector = scalar.ori %is_router, %is_shared : i1
     %packed = scalar.andi %is_block, %gate_vector : i1
     %size = scf.if %selected -> (i64) {
+      %c256_w = scalar.constant 256 : i64
       %c260_w = scalar.constant 260 : i64
       %c512_w = scalar.constant 512 : i64
       %hidden = scalar.constant 2048 : i64
       %value = scalar.constant 4096 : i64
       %c8192_w = scalar.constant 8192 : i64
       %qkv_gate = scalar.constant 12288 : i64
+      %is_hc_any = scalar.ori %is_hc_di, %is_out_hc_down : i1
       %in_a = scf.select %is_4096_2048, %value, %hidden : i64
       %in_b = scf.select %is_shdn, %c512_w, %in_a : i64
-      %inputs = scf.select %is_hc_di, %c8192_w, %in_b : i64
+      %inputs = scf.select %is_hc_any, %c8192_w, %in_b : i64
       %out_a = scf.select %is_qkv_gate, %qkv_gate, %hidden : i64
       %out_b = scf.select %is_qsa_q, %c8192_w, %out_a : i64
       %out_c = scf.select %is_2048_512, %c512_w, %out_b : i64
-      %outputs = scf.select %is_hc_di, %c260_w, %out_c : i64
+      %out_d = scf.select %is_hc_di, %c260_w, %out_c : i64
+      %outputs = scf.select %is_out_hc_down, %c256_w, %out_d : i64
       %root = buffer.constant utf8("flash_next_prepare_q8") : buffer
       %tag = scalar.constant 0 : i64
       %stage = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
