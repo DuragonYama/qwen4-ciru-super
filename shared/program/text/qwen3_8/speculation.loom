@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 // Model-authored proposal widths and optional program pairs for the shared text
-// packet ABI. Four {verification width, proposal stage, verifier stage} I32
-// records cover rounded cohorts of two, four, eight, and sixteen owners. Width
-// includes the anchor. A zero width selects the ordinary phases. The final
-// words hold the configured width ceiling, admitted cohort capacity, and
-// selected record (four selects ordinary programs), padded to 64 bytes (8-byte
-// aligned). Preparation owns all handles and widths. Selection allocates
+// packet ABI. Five {verification width, proposal stage, verifier stage} I32
+// records cover rounded cohorts of two, four, eight, sixteen, and thirty-two
+// owners. Width includes the anchor. A zero width selects the ordinary phases.
+// The final words hold the configured width ceiling, admitted cohort capacity,
+// and selected record (five selects ordinary programs), padded to 80 bytes
+// (8-byte aligned). Preparation owns all handles and widths. Selection allocates
 // nothing and never reads device memory. Both queued banks use the same choice,
 // captured as stage identities before asynchronous dispatch.
 
@@ -16,33 +16,33 @@ func.decl pure @qwen38.speculation_origin(%state: buffer) -> (offset)
 func.decl @qwen38.proposal_level(%count: i32) -> (i32)
 
 // Preparation supplies the width ceiling and the maximum owners admitted by
-// the packet. The optional shorter widths cover up to sixteen simultaneous
+// the packet. The optional shorter widths cover up to thirty-two simultaneous
 // owners. Larger cohorts use the ordinary proposal and verification programs.
 func.def public @qwen38.speculation_configure(%state: buffer, %ceiling: i32, %capacity: i32) {
   %origin = func.call pure @qwen38.speculation_origin(%state) : (buffer) -> (offset)
-  %words = buffer.view %state[%origin] : buffer -> view<16xi32>
-  %limit = scalar.constant 16 : i32
+  %words = buffer.view %state[%origin] : buffer -> view<20xi32>
+  %limit = scalar.constant 32 : i32
   %admitted = scalar.minui %capacity, %limit : i32
-  %ordinary = scalar.constant 4 : i32
-  view.store %ceiling, %words[12] : i32, view<16xi32>
-  view.store %admitted, %words[13] : i32, view<16xi32>
-  view.store %ordinary, %words[14] : i32, view<16xi32>
+  %ordinary = scalar.constant 5 : i32
+  view.store %ceiling, %words[15] : i32, view<20xi32>
+  view.store %admitted, %words[16] : i32, view<20xi32>
+  view.store %ordinary, %words[17] : i32, view<20xi32>
   func.return
 }
 
 // Each registered width is positive, smaller than the configured ceiling, and
-// supported by both supplied programs. Levels one/two/three/four cover
-// two/four/eight/sixteen owners. Entries whose ordinary programs already have
-// that width remain zero.
+// supported by both supplied programs. Levels one/two/three/four/five cover
+// two/four/eight/sixteen/thirty-two owners. Entries whose ordinary programs
+// already have that width remain zero.
 func.def public @qwen38.speculation_register(%state: buffer, %level_value: index, %width: i32, %proposal: i32, %verifier: i32) {
   %origin = func.call pure @qwen38.speculation_origin(%state) : (buffer) -> (offset)
-  %entries = buffer.view %state[%origin] : buffer -> view<4x3xi32>
-  %level = index.assume %level_value [range(%level_value, 1, 4)] : index
+  %entries = buffer.view %state[%origin] : buffer -> view<5x3xi32>
+  %level = index.assume %level_value [range(%level_value, 1, 5)] : index
   %c1 = index.constant 1 : index
   %entry = index.sub %level, %c1 : index
-  view.store %width, %entries[%entry, 0] : i32, view<4x3xi32>
-  view.store %proposal, %entries[%entry, 1] : i32, view<4x3xi32>
-  view.store %verifier, %entries[%entry, 2] : i32, view<4x3xi32>
+  view.store %width, %entries[%entry, 0] : i32, view<5x3xi32>
+  view.store %proposal, %entries[%entry, 1] : i32, view<5x3xi32>
+  view.store %verifier, %entries[%entry, 2] : i32, view<5x3xi32>
   func.return
 }
 
@@ -61,14 +61,14 @@ func.def public @qwen38.speculation_register_width(%state: buffer, %level: index
 // and draft widths. Shared stages can constrain just the neural draft width.
 func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first_count: i32, %next_count: i32, %media_count: i32) -> (i32, i32) {
   %origin = func.call pure @qwen38.speculation_origin(%state) : (buffer) -> (offset)
-  %words = buffer.view %state[%origin] : buffer -> view<16xi32>
-  %entries = buffer.view %state[%origin] : buffer -> view<4x3xi32>
-  %ceiling = view.load %words[12] : view<16xi32> -> i32
-  %capacity = view.load %words[13] : view<16xi32> -> i32
+  %words = buffer.view %state[%origin] : buffer -> view<20xi32>
+  %entries = buffer.view %state[%origin] : buffer -> view<5x3xi32>
+  %ceiling = view.load %words[15] : view<20xi32> -> i32
+  %capacity = view.load %words[16] : view<20xi32> -> i32
   %c0 = scalar.constant 0 : i32
   %c1 = scalar.constant 1 : i32
   %propose_flag = scalar.constant 2 : i32
-  %ordinary_entry = scalar.constant 4 : i32
+  %ordinary_entry = scalar.constant 5 : i32
   %multiple = scalar.cmpi ugt, %first_count, %c1 : i32
   %bounded = scalar.cmpi ule, %first_count, %capacity : i32
   %next_bounded = scalar.cmpi ule, %next_count, %first_count : i32
@@ -80,8 +80,8 @@ func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first
     %level = func.call @qwen38.proposal_level(%first_count) : (i32) -> (i32)
     %entry_word = scalar.subi %level, %c1 : i32
     %entry_value = index.cast %entry_word : i32 to index
-    %entry = index.assume %entry_value [range(%entry_value, 0, 3)] : index
-    %candidate = view.load %entries[%entry, 0] : view<4x3xi32> -> i32
+    %entry = index.assume %entry_value [range(%entry_value, 0, 4)] : index
+    %candidate = view.load %entries[%entry, 0] : view<5x3xi32> -> i32
     %available = scalar.cmpi ne, %candidate, %c0 : i32
     %supported = scf.if %available -> (i1) {
       %bytes = buffer.length %plan
@@ -92,7 +92,7 @@ func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first
       %requests = buffer.view %plan[%plan_origin] : buffer -> view<[%extent]x9xi32>
       %total = scalar.addi %first_count, %next_count : i32
       %count_value = index.cast %total : i32 to index
-      %count = index.assume %count_value [range(%count_value, 1, 32), le(%count_value, %extent)] : index
+      %count = index.assume %count_value [range(%count_value, 1, 64), le(%count_value, %extent)] : index
       %begin = index.constant 0 : index
       %step = index.constant 1 : index
       %yes = scalar.constant true : i1
@@ -126,7 +126,7 @@ func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first
       scf.yield %no : i1
     }
     %chosen_width = scf.select %supported, %candidate, %c0 : i32
-    %proposal = view.load %entries[%entry, 1] : view<4x3xi32> -> i32
+    %proposal = view.load %entries[%entry, 1] : view<5x3xi32> -> i32
     %named_pair = scalar.cmpi sge, %proposal, %c0 : i32
     %override = scalar.andi %supported, %named_pair : i1
     %chosen_entry = scf.select %override, %entry_word, %ordinary_entry : i32
@@ -135,7 +135,7 @@ func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first
   } else {
     scf.yield %c0, %c0, %ordinary_entry : i32, i32, i32
   }
-  view.store %selected, %words[14] : i32, view<16xi32>
+  view.store %selected, %words[17] : i32, view<20xi32>
   func.return %target_width, %neural_width : i32, i32
 }
 
@@ -144,17 +144,17 @@ func.def public @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first
 // alter already queued work.
 func.def public @qwen38.speculation_stages(%state: buffer) -> (i32, i32, i32) {
   %origin = func.call pure @qwen38.speculation_origin(%state) : (buffer) -> (offset)
-  %words = buffer.view %state[%origin] : buffer -> view<16xi32>
-  %selected = view.load %words[14] : view<16xi32> -> i32
-  %ordinary = scalar.constant 4 : i32
+  %words = buffer.view %state[%origin] : buffer -> view<20xi32>
+  %selected = view.load %words[17] : view<20xi32> -> i32
+  %ordinary = scalar.constant 5 : i32
   %active = scalar.cmpi ult, %selected, %ordinary : i32
   %width, %proposal, %verifier = scf.if %active -> (i32, i32, i32) {
     %value = index.cast %selected : i32 to index
-    %entry = index.assume %value [range(%value, 0, 3)] : index
-    %entries = buffer.view %state[%origin] : buffer -> view<4x3xi32>
-    %width = view.load %entries[%entry, 0] : view<4x3xi32> -> i32
-    %proposal = view.load %entries[%entry, 1] : view<4x3xi32> -> i32
-    %verifier = view.load %entries[%entry, 2] : view<4x3xi32> -> i32
+    %entry = index.assume %value [range(%value, 0, 4)] : index
+    %entries = buffer.view %state[%origin] : buffer -> view<5x3xi32>
+    %width = view.load %entries[%entry, 0] : view<5x3xi32> -> i32
+    %proposal = view.load %entries[%entry, 1] : view<5x3xi32> -> i32
+    %verifier = view.load %entries[%entry, 2] : view<5x3xi32> -> i32
     scf.yield %width, %proposal, %verifier : i32, i32, i32
   } else {
     %c0 = scalar.constant 0 : i32

@@ -553,6 +553,7 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %tok_le64 = scalar.cmpi ule, %token_count, %c64_i32 : i32
   %span_le8 = scalar.cmpi ule, %span_count, %c8_i32 : i32
   %span_le16 = scalar.cmpi ule, %span_count, %c16_i32 : i32
+  %span_le32 = scalar.cmpi ule, %span_count, %c32_i32 : i32
   %nonzero_spans = scalar.cmpi ugt, %span_count, %c0_i32 : i32
   %vl4_rec = scalar.cmpi ne, %verify_le4, %c0_i32 : i32
   %vl8_rec = scalar.cmpi ne, %verify_le8, %c0_i32 : i32
@@ -573,7 +574,7 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %ord_nz_m32 = scalar.andi %ord_m32_1, %nonzero_tokens : i1
   %use_verify_m32 = scalar.andi %ord_nz_m32, %vm32_rec : i1
   %ord_m64_0 = scalar.andi %ordinary, %tok_le64 : i1
-  %ord_m64_1 = scalar.andi %ord_m64_0, %span_le16 : i1
+  %ord_m64_1 = scalar.andi %ord_m64_0, %span_le32 : i1
   %ord_nz_m64 = scalar.andi %ord_m64_1, %nonzero_tokens : i1
   %use_verify_m64 = scalar.andi %ord_nz_m64, %vm64_rec : i1
   %m64_or_short_gen = scf.select %use_verify_m64, %verify_m64, %short_or_gen_verifier : i32
@@ -610,7 +611,7 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %sp_warm32_1 = scalar.andi %sp_warm32_0, %span_le16 : i1
   %use_warm_sp32 = scalar.andi %sp_warm32_1, %wm32_rec : i1
   %sp_warm64_0 = scalar.andi %sp_ok, %sp_is_m64 : i1
-  %sp_warm64_1 = scalar.andi %sp_warm64_0, %span_le16 : i1
+  %sp_warm64_1 = scalar.andi %sp_warm64_0, %span_le32 : i1
   %use_warm_sp64 = scalar.andi %sp_warm64_1, %wm64_rec : i1
   %verifier = scf.select %sp_ok, %sp_ver, %verifier_ord : i32
   %proposal = scf.select %sp_ok, %sp_prop, %proposal_ord : i32
@@ -763,13 +764,17 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       %c4_sp = scalar.constant 4 : i64
       %c8_sp = scalar.constant 8 : i64
       %c16_sp = scalar.constant 16 : i64
+      %c32_sp = scalar.constant 32 : i64
       %vl4_spans = scalar.minui %spans, %c4_sp : i64
       %vl8_spans = scalar.minui %spans, %c8_sp : i64
       %vm16_spans = scalar.minui %spans, %c16_sp : i64
+      %vm64_spans = scalar.minui %spans, %c32_sp : i64
       %c256_cap = scalar.constant 256 : i64
       %vl4_cap = scalar.minui %tokens, %c256_cap : i64
       %vm16_prod = scalar.muli %vm16_spans, %verification : i64
       %vm16_cap = scalar.minui %tokens, %vm16_prod : i64
+      %vm64_prod = scalar.muli %vm64_spans, %verification : i64
+      %vm64_cap = scalar.minui %tokens, %vm64_prod : i64
       %vl4_prod = scalar.muli %vl4_spans, %verification : i64
       %vl4_cap_lim = scalar.minui %tokens, %vl4_prod : i64
       %vl8_prod = scalar.muli %vl8_spans, %verification : i64
@@ -777,11 +782,13 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       %can_split_vl4 = scalar.cmpi ule, %vl4_cap_lim, %c256_cap : i64
       %can_split_vl8 = scalar.cmpi ule, %vl8_cap_lim, %c256_cap : i64
       %can_split_vm16 = scalar.cmpi ule, %vm16_cap, %c256_cap : i64
+      %can_split_vm64 = scalar.cmpi ule, %vm64_cap, %c256_cap : i64
       %verify_suffix_root = buffer.constant utf8("flash_next_verify_suffix") : buffer
       %verify_prefix_root = buffer.constant utf8("flash_next_verify_prefix") : buffer
       %vl4_root = scf.select %can_split_vl4, %verify_suffix_root, %verify_root : buffer
       %vl8_root = scf.select %can_split_vl8, %verify_suffix_root, %verify_root : buffer
       %vm16_root = scf.select %can_split_vm16, %verify_suffix_root, %verify_root : buffer
+      %vm64_root = scf.select %can_split_vm64, %verify_suffix_root, %verify_root : buffer
       %vl4_stage = func.call @declare_stage(%vl4_root, %tokens, %vl4_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
       %c3_dot = scalar.constant 3 : i64
       func.call @config_i64(%vl4_stage, %sv_key, %c3_dot) : (i32, buffer, i64)
@@ -794,7 +801,7 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       %vm32_stage = func.call @declare_stage(%vm16_root, %tokens, %vm16_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
       %c6_dot = scalar.constant 6 : i64
       func.call @config_i64(%vm32_stage, %sv_key, %c6_dot) : (i32, buffer, i64)
-      %vm64_stage = func.call @declare_stage(%vm16_root, %tokens, %vm16_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %vm64_stage = func.call @declare_stage(%vm64_root, %tokens, %vm64_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
       %c7_dot = scalar.constant 7 : i64
       func.call @config_i64(%vm64_stage, %sv_key, %c7_dot) : (i32, buffer, i64)
       %l0_res_key = buffer.constant utf8("flash_next.l0_capture_in_residual") : buffer
@@ -830,8 +837,8 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       } else {
         scf.yield %c0_i32 : i32
       }
-      %vm64_pre = scf.if %can_split_vm16 -> (i32) {
-        %vp7 = func.call @declare_stage(%verify_prefix_root, %tokens, %vm16_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %one_root, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %vm64_pre = scf.if %can_split_vm64 -> (i32) {
+        %vp7 = func.call @declare_stage(%verify_prefix_root, %tokens, %vm64_spans, %context, %pool, %model_source, %draft_source, %c0_i32, %one_root, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
         func.call @config_i64(%vp7, %sv_key, %c7_dot) : (i32, buffer, i64)
         func.call @config_i64(%vp7, %l0_res_key, %c1_i64) : (i32, buffer, i64)
         scf.yield %vp7 : i32
@@ -896,11 +903,12 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
         func.call @config_i64(%wm32_stage, %sv_key, %c1_i64) : (i32, buffer, i64)
       }
       view.store %wm32_stage, %sb_words[11] : i32, view<12xi32>
-      // Compact <=64-token, <=16-span decode warm recording for verify_m64 (c=16 w=4):
+      // Compact <=64-token, <=32-span decode warm recording for verify_m64 (c=16 w=4 & c=32 w=2):
       // avoids general_warm fallback (555 MB scratch -> 2.16 MB, erases dead wide WMMA launches!).
       %c64_wcap = scalar.constant 64 : i64
       %wm64_tok = scalar.minui %tokens, %c64_wcap : i64
-      %wm64_stage = func.call @declare_stage(%warm_root, %wm64_tok, %wm32_spn, %context, %pool, %warm_emb_src, %draft_source, %warm_sidecar, %warm_target, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %wm64_spn = scalar.minui %spans, %c32_wcap : i64
+      %wm64_stage = func.call @declare_stage(%warm_root, %wm64_tok, %wm64_spn, %context, %pool, %warm_emb_src, %draft_source, %warm_sidecar, %warm_target, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
       scf.if %native_mtp {
         func.call @config_i64(%wm64_stage, %sv_key, %c1_i64) : (i32, buffer, i64)
       }
@@ -1061,6 +1069,17 @@ func.def @configure_cohort_widths(%state: buffer, %depth: i64, %proposal_capacit
       func.call @qwen38.speculation_register(%state, %sixteen_owners, %sixteen_w, %gen_prop_h, %sixteen_ver) : (buffer, index, i32, i32, i32)
     } else {
       func.call @qwen38.speculation_register_width(%state, %sixteen_owners, %sixteen_w) : (buffer, index, i32)
+    }
+  }
+  // Level 5 (c=32): DFlash2 & MTP w=2 (M<=64, spans<=32 -> verify_m64, full-capacity gen_prop_h!).
+  %shorten_thirtytwo = scalar.cmpi ugt, %depth, %c1_i64 : i64
+  scf.if %shorten_thirtytwo {
+    %thirtytwo_owners = index.constant 5 : index
+    %anchor_and_one_32 = scalar.constant 2 : i32
+    scf.if %has_c16_pair64 {
+      func.call @qwen38.speculation_register(%state, %thirtytwo_owners, %anchor_and_one_32, %gen_prop_h, %vm64_h) : (buffer, index, i32, i32, i32)
+    } else {
+      func.call @qwen38.speculation_register_width(%state, %thirtytwo_owners, %anchor_and_one_32) : (buffer, index, i32)
     }
   }
   func.return
