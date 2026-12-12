@@ -1,0 +1,250 @@
+// Flash-Next GDN projection command composition — Foundry v5.2 G4-vperm-Tier.
+// Fused blk.{L}.attn_qkv_gate.weight [384, 265, 32] i32 (13,025,280 B): [0..255]=qkv (8192), [256..383]=z (4096).
+// blk.{L}.ssm_out.weight [64, 529, 32] i32 (4,333,568 B): N=2048, K=4096.
+// v5.2 upgrades:
+//   - wide_stage: @flash_next_gdn_fused_convolve (eliminates gdn_convolve + qkv buffer!) + overlaps z WMMA with gdn_chunk_card VALU!
+//   - vm16_stage (dp==4): fused @g4_dec_qkvz_m16 + @gdn_decode_s4_cap!
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 31)]
+config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
+func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
+func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
+
+kernel.decl @g4_h256_q8_pack(%active_rows: index, %cols: index) launch(%cols_arg: index, %span_arg: buffer, %in_arg: buffer, %q8_arg: buffer, %sc_arg: buffer)
+kernel.decl @g4_h256_f16_pack(%active_rows: index, %cols: index) launch(%cols_arg: index, %span_arg: buffer, %in_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_dec(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_m16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dec_qkvz(%active_rows: index, %qkv_width: index, %z_width: index) launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer)
+kernel.decl @g4_dec_qkvz_m16(%active_rows: index, %qkv_width: index, %z_width: index) launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer)
+kernel.decl @g4_dense_prefill_f16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xf_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+
+kernel.decl @gdn_decode_cap(%active_spans: index) launch(%row_capacity: index, %span_arg: buffer, %origins_arg: buffer, %state_origin: offset, %history_origin: offset, %qkv_arg: buffer, %conv_weight_arg: buffer, %capture_arg: buffer, %q_cap_origin: offset, %a_cap_origin: offset, %b_cap_origin: offset, %a_arg: buffer, %bias_arg: buffer, %norm_weight_arg: buffer, %z_arg: buffer, %counter_arg: buffer, %state: buffer, %history: buffer, %alpha_arg: buffer, %beta_arg: buffer, %output_arg: buffer)
+kernel.decl @gdn_decode_s4_cap(%active_spans: index) launch(%row_capacity: index, %span_arg: buffer, %origins_arg: buffer, %state_origin: offset, %history_origin: offset, %qkv_arg: buffer, %conv_weight_arg: buffer, %capture_arg: buffer, %q_cap_origin: offset, %a_cap_origin: offset, %b_cap_origin: offset, %a_arg: buffer, %bias_arg: buffer, %norm_weight_arg: buffer, %z_arg: buffer, %counter_arg: buffer, %state: buffer, %history: buffer, %alpha_arg: buffer, %beta_arg: buffer, %output_arg: buffer)
+kernel.decl @gdn_convolve(%active_spans: index) launch(%row_capacity: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %weight_arg: buffer, %history_arg: buffer, %convolved_arg: buffer, %norm_arg: buffer)
+kernel.decl @gdn_chunk_card(%spans: index) launch(%span_buf: buffer, %origins: buffer, %layer_origin: offset, %x: buffer, %inverse: buffer, %alpha: buffer, %beta: buffer, %ssm_a: buffer, %dt_bias: buffer, %arena: buffer, %out: buffer)
+kernel.decl @gdn_recur_window(%active_spans: index) launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer)
+kernel.decl @gdn_gate(%live_rows: index) launch(%span_arg: buffer, %raw_arg: buffer, %z_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @gdn_beta_alpha_q8(%active_rows: index, %v_heads: index) launch(%split_scales: i1, %inputs_arg: index, %v_heads_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %beta_arg: buffer, %alpha_arg: buffer)
+kernel.decl @flash_next_prefetch(%chunks: index) launch(%first: index, %weight: buffer, %sink: buffer)
+func.decl pure @flash_next_decode_prefetch(%workload_count: index, %chunks: index) -> (index)
+command.decl @flash_next_gdn_fused_convolve(%active_rows: index, %active_spans: index, %history_origin: offset, %capture_origin: offset) launch(%epoch: buffer, %rows: buffer, %input: buffer, %weight: buffer, %conv_weight: buffer, %arena: buffer, %convolved: buffer, %inverse_norm: buffer, %capture: buffer)
+command.decl @flash_next_gdn_state(%workload_count: index, %span_count: index, %layer: index, %state_origin: offset) launch(%parameters: buffer, %span: buffer, %rows: buffer, %input: buffer, %z: buffer, %alpha: buffer, %beta: buffer, %arena: buffer, %output: buffer, %capture: buffer, %xq: buffer, %xsc: buffer, %xf: buffer)
+
+command.def public @flash_next_gdn_attention(%workload_count: index, %span_count: index, %layer: index, %state_origin: offset) launch(%parameters: buffer, %span: buffer, %input: buffer, %rows: buffer, %arena: buffer, %output: buffer, %capture: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %hidden = index.constant 2048 : index
+  %value_width = index.constant 4096 : index
+  %value_row_bytes = index.constant 8192 : offset
+  %scalar_row_bytes = index.constant 128 : offset
+  %value_bytes = index.scale %tokens, %value_row_bytes : index, offset -> offset
+  %scalar_bytes = index.scale %tokens, %scalar_row_bytes : index, offset -> offset
+  %z = buffer.alloca<global> align(256) %value_bytes : buffer
+  %alpha = buffer.alloca<global> align(256) %scalar_bytes : buffer
+  %beta = buffer.alloca<global> align(256) %scalar_bytes : buffer
+  %gated = buffer.alloca<global> align(256) %value_bytes : buffer
+  %xq_rb = index.constant 2048 : offset
+  %xsc_rb = index.constant 32 : offset
+  %xf_rb = index.constant 4096 : offset
+  %xq_bytes = index.scale %tokens, %xq_rb : index, offset -> offset
+  %xsc_bytes = index.scale %tokens, %xsc_rb : index, offset -> offset
+  %xf_bytes = index.scale %tokens, %xf_rb : index, offset -> offset
+  %xq = buffer.alloca<global> align(256) %xq_bytes : buffer
+  %xsc = buffer.alloca<global> align(256) %xsc_bytes : buffer
+  %xf = buffer.alloca<global> align(256) %xf_bytes : buffer
+  %qkv_gate = command.parameter %parameters, "blk.{}.attn_qkv_gate.weight"[%layer] : view<384x265x32xi32>
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c8192 = index.constant 8192 : index
+  %qkv_weight = view.subview %qkv_gate[%c0, %c0, %c0] : view<384x265x32xi32> -> view<256x265x32xi32>
+  %z_weight = view.subview %qkv_gate[%c256, %c0, %c0] : view<384x265x32xi32> -> view<128x265x32xi32>
+  %ba_weight = command.parameter %parameters, "blk.{}.ssm_beta_alpha.weight"[%layer] : view<64x64x34xi8>
+  %output_weight = command.parameter %parameters, "blk.{}.ssm_out.weight"[%layer] : view<4333568xi8>
+  %wide_p = config.get @flash_next.wide_stage : index
+  %is_wide_p = index.cmp ne, %wide_p, %c0 : index
+  scf.if %is_wide_p {
+    %layer_group_size = index.constant 4 : index
+    %prior_qsa = index.div %layer, %layer_group_size : index
+    %ordinal = index.sub %layer, %prior_qsa : index
+    %transition_bytes = index.constant 16640 : offset
+    %prefix = index.scale %ordinal, %transition_bytes : index, offset -> offset
+    %capture_origin = index.scale %tokens, %prefix : index, offset -> offset
+    %qkv_row_bytes = index.constant 16384 : offset
+    %norm_row_bytes = index.constant 128 : offset
+    %state_bytes = index.constant 2097152 : offset
+    %history_origin = index.add %state_origin, %state_bytes : offset
+    %qkv_bytes = index.scale %tokens, %qkv_row_bytes : index, offset -> offset
+    %norm_bytes = index.scale %tokens, %norm_row_bytes : index, offset -> offset
+    %convolved = buffer.alloca<global> align(256) %qkv_bytes : buffer
+    %inverse_norm = buffer.alloca<global> align(256) %norm_bytes : buffer
+    %raw = buffer.alloca<global> align(256) %value_bytes : buffer
+    %conv_weight = command.parameter %parameters, "blk.{}.ssm_conv1d.weight"[%layer] : view<8192x4xf32>
+    %a_p = command.parameter %parameters, "blk.{}.ssm_a"[%layer] : view<32xf32>
+    %bias_p = command.parameter %parameters, "blk.{}.ssm_dt.bias"[%layer] : view<32xf32>
+    %norm_weight_p = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<128xf32>
+    %ba_split_w = scalar.constant false : i1
+    %v_heads_ba_w = index.constant 32 : index
+    command.concurrent {
+      kernel.launch @g4_h256_f16_pack[%workload_count, %hidden](%hidden, %span, %input, %xf) : [index, index](index, buffer, buffer, buffer)
+      kernel.launch @gdn_beta_alpha_q8[%workload_count, %v_heads_ba_w](%ba_split_w, %hidden, %v_heads_ba_w, %span, %input, %ba_weight, %beta, %alpha) : [index, index](i1, index, index, buffer, buffer, view<64x64x34xi8>, buffer, buffer)
+    }
+    command.launch @flash_next_gdn_fused_convolve[%workload_count, %span_count, %history_origin, %capture_origin](%span, %rows, %xf, %qkv_weight, %conv_weight, %arena, %convolved, %inverse_norm, %capture) : [index, index, offset, offset](buffer, buffer, buffer, view<256x265x32xi32>, view<8192x4xf32>, buffer, buffer, buffer, buffer)
+    command.concurrent {
+      kernel.launch @gdn_recur_window[%span_count](%span, %rows, %state_origin, %convolved, %inverse_norm, %alpha, %beta, %a_p, %bias_p, %arena, %raw) : [index](buffer, buffer, offset, buffer, buffer, buffer, buffer, view<32xf32>, view<32xf32>, buffer, buffer)
+      kernel.launch @gdn_chunk_card[%span_count](%span, %rows, %state_origin, %convolved, %inverse_norm, %alpha, %beta, %a_p, %bias_p, %arena, %raw) : [index](buffer, buffer, offset, buffer, buffer, buffer, buffer, view<32xf32>, view<32xf32>, buffer, buffer)
+      kernel.launch @g4_dense_prefill_f16[%workload_count, %value_width](%tokens, %value_width, %hidden, %span, %xf, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, view<128x265x32xi32>, buffer)
+    }
+    kernel.launch @gdn_gate[%workload_count](%span, %raw, %z, %norm_weight_p, %gated) : [index](buffer, buffer, buffer, view<128xf32>, buffer)
+  } else {
+    %dp_p = config.get @flash_next.dot_packet : index
+    %dec_rows_p = config.get @flash_next.gdn_decode_rows : index
+    %c1_p = index.constant 1 : index
+    %c2_p = index.constant 2 : index
+    %c3_p = index.constant 3 : index
+    %c4_p = index.constant 4 : index
+    %c5_p = index.constant 5 : index
+    %c8_p = index.constant 8 : index
+    %c16_p = index.constant 16 : index
+    %is_dp2_p = index.cmp eq, %dp_p, %c2_p : index
+    %is_dp3_p = index.cmp eq, %dp_p, %c3_p : index
+    %is_dp4_p = index.cmp eq, %dp_p, %c4_p : index
+    %is_dp5_p = index.cmp eq, %dp_p, %c5_p : index
+    %is_dp_le4_p = scalar.ori %is_dp2_p, %is_dp3_p : i1
+    %is_dp_le4_5_p = scalar.ori %is_dp_le4_p, %is_dp5_p : i1
+    %is_dp_m16_p = scalar.ori %is_dp4_p, %is_dp5_p : i1
+    %dec_ok8_p = index.cmp uge, %dec_rows_p, %c8_p : index
+    %dec_ok16_p = index.cmp uge, %dec_rows_p, %c16_p : index
+    %fused_le4_5_p = scalar.andi %is_dp_le4_5_p, %dec_ok8_p : i1
+    %fused_dp4_p = scalar.andi %is_dp4_p, %dec_ok16_p : i1
+    %fused_qkvz_p = scalar.ori %fused_le4_5_p, %fused_dp4_p : i1
+    scf.if %fused_qkvz_p {
+      %qkv_row_bytes_f = index.constant 16384 : offset
+      %qkv_bytes_f = index.scale %tokens, %qkv_row_bytes_f : index, offset -> offset
+      %qkv_f = buffer.alloca<global> align(256) %qkv_bytes_f : buffer
+      %counter_words_f = index.constant 512 : index
+      %counter_bytes_f = index.constant 2048 : offset
+      %counters_f = buffer.alloca<global> align(256) %counter_bytes_f : buffer
+      %ba_split_f = scalar.constant false : i1
+      %v_heads_ba_f = index.constant 32 : index
+      command.concurrent {
+        kernel.launch @g4_h256_q8_pack[%workload_count, %hidden](%hidden, %span, %input, %xq, %xsc) : [index, index](index, buffer, buffer, buffer, buffer)
+        kernel.launch @gdn_beta_alpha_q8[%workload_count, %v_heads_ba_f](%ba_split_f, %hidden, %v_heads_ba_f, %span, %input, %ba_weight, %beta, %alpha) : [index, index](i1, index, index, buffer, buffer, view<64x64x34xi8>, buffer, buffer)
+      }
+      scf.if %is_dp_m16_p {
+        kernel.launch @g4_dec_qkvz_m16[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+      } else {
+        kernel.launch @g4_dec_qkvz[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+      }
+      %spans_f = config.get @flash_next.span_capacity : index
+      %vw_f = config.get @flash_next.verification_width : index
+      %cap_slots_f, %cmp_f = func.call pure @flash_next_capture_capacity(%tokens, %spans_f, %vw_f) : (index, index, index) -> (index, i1)
+      %lgs_f = index.constant 4 : index
+      %pqsa_f = index.div %layer, %lgs_f : index
+      %ord_f = index.sub %layer, %pqsa_f : index
+      %tb_f = index.constant 16640 : offset
+      %pfx_f = index.scale %ord_f, %tb_f : index, offset -> offset
+      %qe_f = index.constant 16384 : offset
+      %ge_f = index.constant 128 : offset
+      %apfx_f = index.add %pfx_f, %qe_f : offset
+      %bpfx_f = index.add %apfx_f, %ge_f : offset
+      %q_rel_f = index.scale %cap_slots_f, %pfx_f : index, offset -> offset
+      %a_rel_f = index.scale %cap_slots_f, %apfx_f : index, offset -> offset
+      %b_rel_f = index.scale %cap_slots_f, %bpfx_f : index, offset -> offset
+      %in_res_f = config.get @flash_next.l0_capture_in_residual : index
+      %use_res_f = index.cmp ne, %in_res_f, %c0 : index
+      %z_off_f = index.constant 0 : offset
+      %base_off_f = scf.if %use_res_f -> (offset) {
+        %pkt_f = config.get @qwen38.packet_capacity : index
+        %l0_o_f = func.call pure @flash_next_l0_capture_origin(%pkt_f) : (index) -> (offset)
+        scf.yield %l0_o_f : offset
+      } else {
+        scf.yield %z_off_f : offset
+      }
+      %q_ori_f = index.add %base_off_f, %q_rel_f : offset
+      %a_ori_f = index.add %base_off_f, %a_rel_f : offset
+      %b_ori_f = index.add %base_off_f, %b_rel_f : offset
+      %sb_f = index.constant 2097152 : offset
+      %hist_o_f = index.add %state_origin, %sb_f : offset
+      %conv_w_f = command.parameter %parameters, "blk.{}.ssm_conv1d.weight"[%layer] : view<8192x4xf32>
+      %a_f = command.parameter %parameters, "blk.{}.ssm_a"[%layer] : view<32xf32>
+      %bias_f = command.parameter %parameters, "blk.{}.ssm_dt.bias"[%layer] : view<32xf32>
+      %norm_w_f = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<128xf32>
+      scf.if %is_dp4_p {
+        %use_s4f = index.cmp ugt, %span_count, %c1_p : index
+        %s4_spf = scf.select %use_s4f, %span_count, %c0 : index
+        %s1_spf = scf.select %use_s4f, %c0, %span_count : index
+        command.concurrent {
+          kernel.launch @gdn_decode_cap[%s1_spf](%tokens, %span, %rows, %state_origin, %hist_o_f, %qkv_f, %conv_w_f, %capture, %q_ori_f, %a_ori_f, %b_ori_f, %a_f, %bias_f, %norm_w_f, %z, %counters_f, %arena, %arena, %alpha, %beta, %gated) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+          kernel.launch @gdn_decode_s4_cap[%s4_spf](%tokens, %span, %rows, %state_origin, %hist_o_f, %qkv_f, %conv_w_f, %capture, %q_ori_f, %a_ori_f, %b_ori_f, %a_f, %bias_f, %norm_w_f, %z, %counters_f, %arena, %arena, %alpha, %beta, %gated) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        }
+      } else {
+        kernel.launch @gdn_decode_cap[%span_count](%tokens, %span, %rows, %state_origin, %hist_o_f, %qkv_f, %conv_w_f, %capture, %q_ori_f, %a_ori_f, %b_ori_f, %a_f, %bias_f, %norm_w_f, %z, %counters_f, %arena, %arena, %alpha, %beta, %gated) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+    } else {
+      %qkv_head = index.constant 16 : index
+      %qkv_chunks = func.call pure @flash_next_decode_prefetch(%workload_count, %qkv_head) : (index, index) -> (index)
+      %first_chunk = index.constant 0 : index
+      %sink_bytes = index.constant 16 : offset
+      %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
+      %z_c4 = index.constant 4 : index
+      %z_c16 = index.constant 16 : index
+      %z_is_le4 = index.cmp ule, %workload_count, %z_c4 : index
+      %z_is_le16 = index.cmp ule, %workload_count, %z_c16 : index
+      %z_gt4 = index.cmp ugt, %workload_count, %z_c4 : index
+      %z_is_m16 = scalar.andi %z_gt4, %z_is_le16 : i1
+      %z_rd = scf.select %z_is_le4, %workload_count, %c0 : index
+      %z_r16 = scf.select %z_is_m16, %workload_count, %c0 : index
+      %z_rm = scf.select %z_is_le16, %c0, %workload_count : index
+      %z_q8 = scf.select %z_is_le16, %workload_count, %c0 : index
+      command.concurrent {
+        kernel.launch @g4_h256_q8_pack[%z_q8, %hidden](%hidden, %span, %input, %xq, %xsc) : [index, index](index, buffer, buffer, buffer, buffer)
+        kernel.launch @g4_h256_f16_pack[%z_rm, %hidden](%hidden, %span, %input, %xf) : [index, index](index, buffer, buffer, buffer)
+        kernel.launch @flash_next_prefetch[%qkv_chunks](%first_chunk, %qkv_weight, %sink) : [index](index, view<256x265x32xi32>, buffer)
+        %ba_split = scalar.constant false : i1
+        %v_heads_ba = index.constant 32 : index
+        kernel.launch @gdn_beta_alpha_q8[%workload_count, %v_heads_ba](%ba_split, %hidden, %v_heads_ba, %span, %input, %ba_weight, %beta, %alpha) : [index, index](i1, index, index, buffer, buffer, view<64x64x34xi8>, buffer, buffer)
+      }
+      command.concurrent {
+        kernel.launch @g4_dense_dec[%z_rd, %value_width](%tokens, %value_width, %hidden, %span, %xq, %xsc, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, buffer, view<128x265x32xi32>, buffer)
+        kernel.launch @g4_dense_m16[%z_r16, %value_width](%tokens, %value_width, %hidden, %span, %xq, %xsc, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, buffer, view<128x265x32xi32>, buffer)
+        kernel.launch @g4_dense_prefill_f16[%z_rm, %value_width](%tokens, %value_width, %hidden, %span, %xf, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, view<128x265x32xi32>, buffer)
+      }
+      command.launch @flash_next_gdn_state[%workload_count, %span_count, %layer, %state_origin](%parameters, %span, %rows, %input, %z, %alpha, %beta, %arena, %gated, %capture, %xq, %xsc, %xf) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  // GDN output projection (ssm_out.weight [2048, 4096] G4-vperm-Tier!)
+  %oq_rb = index.constant 4096 : offset
+  %osc_rb = index.constant 64 : offset
+  %of_rb = index.constant 8192 : offset
+  %oq_bytes = index.scale %tokens, %oq_rb : index, offset -> offset
+  %osc_bytes = index.scale %tokens, %osc_rb : index, offset -> offset
+  %of_bytes = index.scale %tokens, %of_rb : index, offset -> offset
+  %oq = buffer.alloca<global> align(256) %oq_bytes : buffer
+  %osc = buffer.alloca<global> align(256) %osc_bytes : buffer
+  %of = buffer.alloca<global> align(256) %of_bytes : buffer
+  %o_c4 = index.constant 4 : index
+  %o_c16 = index.constant 16 : index
+  %o_is_le4 = index.cmp ule, %workload_count, %o_c4 : index
+  %o_is_le16 = index.cmp ule, %workload_count, %o_c16 : index
+  %o_gt4 = index.cmp ugt, %workload_count, %o_c4 : index
+  %o_is_m16 = scalar.andi %o_gt4, %o_is_le16 : i1
+  %o_rd = scf.select %o_is_le4, %workload_count, %c0 : index
+  %o_r16 = scf.select %o_is_m16, %workload_count, %c0 : index
+  %o_rm = scf.select %o_is_le16, %c0, %workload_count : index
+  %o_q8 = scf.select %o_is_le16, %workload_count, %c0 : index
+  command.concurrent {
+    kernel.launch @g4_h256_q8_pack[%o_q8, %value_width](%value_width, %span, %gated, %oq, %osc) : [index, index](index, buffer, buffer, buffer, buffer)
+    kernel.launch @g4_h256_f16_pack[%o_rm, %value_width](%value_width, %span, %gated, %of) : [index, index](index, buffer, buffer, buffer)
+  }
+  command.concurrent {
+    kernel.launch @g4_dense_dec[%o_rd, %hidden](%tokens, %hidden, %value_width, %span, %oq, %osc, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+    kernel.launch @g4_dense_m16[%o_r16, %hidden](%tokens, %hidden, %value_width, %span, %oq, %osc, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+    kernel.launch @g4_dense_prefill_f16[%o_rm, %hidden](%tokens, %hidden, %value_width, %span, %of, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
+  }
+  command.return
+}
