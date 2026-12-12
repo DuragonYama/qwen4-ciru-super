@@ -663,6 +663,39 @@
         "max_tokens": 64
       }
     },
+    "vision-dflash-1m-c16-prefill8k": {
+      "service": "vision-chat",
+      "variant": "ud-q4-k-xl-vision-dflash",
+      "programs": "vision-source",
+      "options": {
+        "sampling": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20
+        }
+      },
+      "execution": {
+        "rows": 16,
+        "context_capacity": 1048576,
+        "prefill_capacity": 8192,
+        "draft_depth": 15,
+        "continuation_epochs": 2,
+        "checkpoint_capacity": 16,
+        "max_tokens": 131072,
+        "prefix_cache_capacity": 16
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      }
+    },
     "vision-dflash-1m-c32": {
       "service": "vision-chat",
       "variant": "ud-q4-k-xl-vision-dflash",
