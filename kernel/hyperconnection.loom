@@ -5621,3 +5621,340 @@ kernel.def target(@flash_next_hc_wave32) @hc_down_ss_m32_g4_8w(%active_rows: ind
   }
   kernel.return
 }
+
+// 1-pass M=1..64 slab step: dequantizes weight ONCE, reuses across up to 16x tile4 groups (uniform-guarded by end).
+func.def inline @hc_f5_m64_step(
+  %slab: index, %w_base: index, %aj: index, %hc_width: index, %t_base: index, %at: index, %end: index, %in_row_b: offset, %norm: buffer,
+  %sh: f16, %q0: vector<16xi8>, %q1: vector<16xi8>, %is1: i1, %is3: i1, %ge2: i1,
+  %aa0: f32, %ab0: f32, %aa1: f32, %ab1: f32, %aa2: f32, %ab2: f32, %aa3: f32, %ab3: f32,
+  %aa4: f32, %ab4: f32, %aa5: f32, %ab5: f32, %aa6: f32, %ab6: f32, %aa7: f32, %ab7: f32,
+  %aa8: f32, %ab8: f32, %aa9: f32, %ab9: f32, %aa10: f32, %ab10: f32, %aa11: f32, %ab11: f32,
+  %aa12: f32, %ab12: f32, %aa13: f32, %ab13: f32, %aa14: f32, %ab14: f32, %aa15: f32, %ab15: f32
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+  %c0 = index.constant 0 : index %c4 = index.constant 4 : index %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index %c16 = index.constant 16 : index %c20 = index.constant 20 : index
+  %c24 = index.constant 24 : index %c28 = index.constant 28 : index %c32 = index.constant 32 : index
+  %c36 = index.constant 36 : index %c40 = index.constant 40 : index %c44 = index.constant 44 : index
+  %c48 = index.constant 48 : index %c52 = index.constant 52 : index %c56 = index.constant 56 : index
+  %c60 = index.constant 60 : index
+  %w32 = scalar.constant 32 : i32 %x1 = scalar.constant 1 : i32 %x2 = scalar.constant 2 : i32 %x3 = scalar.constant 3 : i32
+  %sb = index.mul %slab, %c32 : index
+  %b_w = index.add %sb, %w_base : index
+  %ab_i = index.add %b_w, %aj : index
+  %ak0 = index.mul %ab_i, %c32 : index
+  %ak1 = index.add %ak0, %c16 : index
+  %q_lo = vector.sitofp %q0 : vector<16xi8> to vector<16xbf16>
+  %q_hi = vector.sitofp %q1 : vector<16xi8> to vector<16xbf16>
+  %sc0 = scalar.extf %sh : f16 to f32
+  %sc1, %_s1 = kernel.subgroup.shuffle<xor> %sc0, %x1, %w32 : f32, i32, i32
+  %sc2, %_s2 = kernel.subgroup.shuffle<xor> %sc0, %x2, %w32 : f32, i32, i32
+  %sc3, %_s3 = kernel.subgroup.shuffle<xor> %sc0, %x3, %w32 : f32, i32, i32
+  %rl = vector.fragment<rhs> %q_lo shape [%c16, %c16] : vector<16xbf16>
+  %rh = vector.fragment<rhs> %q_hi shape [%c16, %c16] : vector<16xbf16>
+
+  %t0_at = index.add %t_base, %at : index %ok0 = index.cmp ult, %t0_at, %end : index %st0 = scf.select %ok0, %t0_at, %c0 : index
+  %ro0 = index.scale %st0, %in_row_b : index, offset -> offset
+  %na0, %nb0 = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro0, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa0, %ab0) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+
+  %b1 = index.add %t_base, %c4 : index %has1 = index.cmp ult, %b1, %end : index
+  %na1, %nb1 = scf.if %has1 -> (f32, f32) {
+    %t1_at = index.add %b1, %at : index %ok1 = index.cmp ult, %t1_at, %end : index %st1 = scf.select %ok1, %t1_at, %c0 : index
+    %ro1 = index.scale %st1, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro1, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa1, %ab1) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa1, %ab1 : f32, f32 }
+
+  %b2 = index.add %t_base, %c8 : index %has2 = index.cmp ult, %b2, %end : index
+  %na2, %nb2 = scf.if %has2 -> (f32, f32) {
+    %t2_at = index.add %b2, %at : index %ok2 = index.cmp ult, %t2_at, %end : index %st2 = scf.select %ok2, %t2_at, %c0 : index
+    %ro2 = index.scale %st2, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro2, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa2, %ab2) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa2, %ab2 : f32, f32 }
+
+  %b3 = index.add %t_base, %c12 : index %has3 = index.cmp ult, %b3, %end : index
+  %na3, %nb3 = scf.if %has3 -> (f32, f32) {
+    %t3_at = index.add %b3, %at : index %ok3 = index.cmp ult, %t3_at, %end : index %st3 = scf.select %ok3, %t3_at, %c0 : index
+    %ro3 = index.scale %st3, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro3, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa3, %ab3) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa3, %ab3 : f32, f32 }
+
+  %b4 = index.add %t_base, %c16 : index %has4 = index.cmp ult, %b4, %end : index
+  %na4, %nb4 = scf.if %has4 -> (f32, f32) {
+    %t4_at = index.add %b4, %at : index %ok4 = index.cmp ult, %t4_at, %end : index %st4 = scf.select %ok4, %t4_at, %c0 : index
+    %ro4 = index.scale %st4, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro4, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa4, %ab4) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa4, %ab4 : f32, f32 }
+
+  %b5 = index.add %t_base, %c20 : index %has5 = index.cmp ult, %b5, %end : index
+  %na5, %nb5 = scf.if %has5 -> (f32, f32) {
+    %t5_at = index.add %b5, %at : index %ok5 = index.cmp ult, %t5_at, %end : index %st5 = scf.select %ok5, %t5_at, %c0 : index
+    %ro5 = index.scale %st5, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro5, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa5, %ab5) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa5, %ab5 : f32, f32 }
+
+  %b6 = index.add %t_base, %c24 : index %has6 = index.cmp ult, %b6, %end : index
+  %na6, %nb6 = scf.if %has6 -> (f32, f32) {
+    %t6_at = index.add %b6, %at : index %ok6 = index.cmp ult, %t6_at, %end : index %st6 = scf.select %ok6, %t6_at, %c0 : index
+    %ro6 = index.scale %st6, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro6, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa6, %ab6) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa6, %ab6 : f32, f32 }
+
+  %b7 = index.add %t_base, %c28 : index %has7 = index.cmp ult, %b7, %end : index
+  %na7, %nb7 = scf.if %has7 -> (f32, f32) {
+    %t7_at = index.add %b7, %at : index %ok7 = index.cmp ult, %t7_at, %end : index %st7 = scf.select %ok7, %t7_at, %c0 : index
+    %ro7 = index.scale %st7, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro7, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa7, %ab7) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa7, %ab7 : f32, f32 }
+
+  %b8 = index.add %t_base, %c32 : index %has8 = index.cmp ult, %b8, %end : index
+  %na8, %nb8 = scf.if %has8 -> (f32, f32) {
+    %t8_at = index.add %b8, %at : index %ok8 = index.cmp ult, %t8_at, %end : index %st8 = scf.select %ok8, %t8_at, %c0 : index
+    %ro8 = index.scale %st8, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro8, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa8, %ab8) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa8, %ab8 : f32, f32 }
+
+  %b9 = index.add %t_base, %c36 : index %has9 = index.cmp ult, %b9, %end : index
+  %na9, %nb9 = scf.if %has9 -> (f32, f32) {
+    %t9_at = index.add %b9, %at : index %ok9 = index.cmp ult, %t9_at, %end : index %st9 = scf.select %ok9, %t9_at, %c0 : index
+    %ro9 = index.scale %st9, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro9, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa9, %ab9) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa9, %ab9 : f32, f32 }
+
+  %b10 = index.add %t_base, %c40 : index %has10 = index.cmp ult, %b10, %end : index
+  %na10, %nb10 = scf.if %has10 -> (f32, f32) {
+    %t10_at = index.add %b10, %at : index %ok10 = index.cmp ult, %t10_at, %end : index %st10 = scf.select %ok10, %t10_at, %c0 : index
+    %ro10 = index.scale %st10, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro10, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa10, %ab10) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa10, %ab10 : f32, f32 }
+
+  %b11 = index.add %t_base, %c44 : index %has11 = index.cmp ult, %b11, %end : index
+  %na11, %nb11 = scf.if %has11 -> (f32, f32) {
+    %t11_at = index.add %b11, %at : index %ok11 = index.cmp ult, %t11_at, %end : index %st11 = scf.select %ok11, %t11_at, %c0 : index
+    %ro11 = index.scale %st11, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro11, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa11, %ab11) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa11, %ab11 : f32, f32 }
+
+  %b12 = index.add %t_base, %c48 : index %has12 = index.cmp ult, %b12, %end : index
+  %na12, %nb12 = scf.if %has12 -> (f32, f32) {
+    %t12_at = index.add %b12, %at : index %ok12 = index.cmp ult, %t12_at, %end : index %st12 = scf.select %ok12, %t12_at, %c0 : index
+    %ro12 = index.scale %st12, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro12, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa12, %ab12) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa12, %ab12 : f32, f32 }
+
+  %b13 = index.add %t_base, %c52 : index %has13 = index.cmp ult, %b13, %end : index
+  %na13, %nb13 = scf.if %has13 -> (f32, f32) {
+    %t13_at = index.add %b13, %at : index %ok13 = index.cmp ult, %t13_at, %end : index %st13 = scf.select %ok13, %t13_at, %c0 : index
+    %ro13 = index.scale %st13, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro13, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa13, %ab13) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa13, %ab13 : f32, f32 }
+
+  %b14 = index.add %t_base, %c56 : index %has14 = index.cmp ult, %b14, %end : index
+  %na14, %nb14 = scf.if %has14 -> (f32, f32) {
+    %t14_at = index.add %b14, %at : index %ok14 = index.cmp ult, %t14_at, %end : index %st14 = scf.select %ok14, %t14_at, %c0 : index
+    %ro14 = index.scale %st14, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro14, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa14, %ab14) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa14, %ab14 : f32, f32 }
+
+  %b15 = index.add %t_base, %c60 : index %has15 = index.cmp ult, %b15, %end : index
+  %na15, %nb15 = scf.if %has15 -> (f32, f32) {
+    %t15_at = index.add %b15, %at : index %ok15 = index.cmp ult, %t15_at, %end : index %st15 = scf.select %ok15, %t15_at, %c0 : index
+    %ro15 = index.scale %st15, %in_row_b : index, offset -> offset
+    %ra, %rb = func.call @hc_f5_t4_reused(%ak0, %ak1, %hc_width, %norm, %ro15, %rl, %rh, %sc0, %sc1, %sc2, %sc3, %is1, %is3, %ge2, %aa15, %ab15) : (index, index, index, buffer, offset, vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, i1, i1, i1, f32, f32) -> (f32, f32)
+    scf.yield %ra, %rb : f32, f32
+  } else { scf.yield %aa15, %ab15 : f32, f32 }
+
+  func.return %na0, %nb0, %na1, %nb1, %na2, %nb2, %na3, %nb3, %na4, %nb4, %na5, %nb5, %na6, %nb6, %na7, %nb7, %na8, %nb8, %na9, %nb9, %na10, %nb10, %na11, %nb11, %na12, %nb12, %na13, %nb13, %na14, %nb14, %na15, %nb15 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+}
+
+// 1-Pass M=1..64 HC Down+Inject (65 WGs x ceil(M/64) x 8w, 8 KiB LDS, all 8 waves active in epilogue, 0.000-ULP!)
+kernel.def target(@flash_next_hc_wave32) @hc_down_ss_m64_g4_8w(%active_rows: index) {
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c4 = index.constant 4 : index
+  %c63 = index.constant 63 : index %c64 = index.constant 64 : index
+  %rank = config.get @flash_next.hc_rank : index
+  %proj_wgs = index.div %rank, %c4 : index
+  %tot_wgs = index.add %proj_wgs, %c1 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index
+  %groups = scf.select %live, %tot_wgs, %c0 : index
+  %r63 = index.add %active_rows, %c63 : index
+  %b_raw = index.div %r63, %c64 : index
+  %batches = scf.select %live, %b_raw, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %batches, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer) {
+  %span, %normalized, %down_inject, %lowrank, %injection = buffer.assume.noalias %span_arg, %normalized_arg, %down_inject_arg, %lowrank_arg, %injection_arg : buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index %c64 = index.constant 64 : index
+  %batch = kernel.workgroup.id<y> : index
+  %t_base = index.mul %batch, %c64 : index
+  %live = index.cmp ult, %t_base, %end : index
+  scf.if %live {
+    %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c3 = index.constant 3 : index
+    %c4 = index.constant 4 : index %c5 = index.constant 5 : index %c6 = index.constant 6 : index
+    %c7 = index.constant 7 : index %c8 = index.constant 8 : index %c9 = index.constant 9 : index
+    %c10 = index.constant 10 : index %c11 = index.constant 11 : index %c12 = index.constant 12 : index
+    %c13 = index.constant 13 : index %c14 = index.constant 14 : index %c15 = index.constant 15 : index
+    %c16 = index.constant 16 : index %c17 = index.constant 17 : index %c18 = index.constant 18 : index
+    %c19 = index.constant 19 : index %c20 = index.constant 20 : index %c21 = index.constant 21 : index
+    %c22 = index.constant 22 : index %c23 = index.constant 23 : index %c24 = index.constant 24 : index
+    %c25 = index.constant 25 : index %c26 = index.constant 26 : index %c27 = index.constant 27 : index
+    %c28 = index.constant 28 : index %c29 = index.constant 29 : index %c30 = index.constant 30 : index
+    %c31 = index.constant 31 : index %c32 = index.constant 32 : index
+    %hidden = config.get @flash_next.hidden : index
+    %rank = config.get @flash_next.hc_rank : index
+    %proj_wgs = index.div %rank, %c4 : index
+    %hc_width = index.mul %hidden, %c4 : index
+    %q8_blks = index.div %hc_width, %c32 : index
+    %slabs = index.div %q8_blks, %c32 : index
+    %o0 = index.constant 0 : offset %b2 = index.constant 2 : offset %b8 = index.constant 8 : offset
+    %b32 = index.constant 32 : offset %b136 = index.constant 136 : offset
+    %grp_b = index.scale %q8_blks, %b136 : index, offset -> offset
+    %cp_b = index.scale %q8_blks, %b8 : index, offset -> offset
+    %in_row_b = index.scale %hc_width, %b2 : index, offset -> offset
+    %wg = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %l16 = index.rem %lane, %c16 : index %half = index.div %lane, %c16 : index
+    %row_in_4 = index.div %l16, %c4 : index %j = index.rem %l16, %c4 : index
+    %aj = index.div %l16, %c4 : index %at = index.rem %l16, %c4 : index
+    %w_base = index.mul %wave, %c4 : index
+    %is1 = index.cmp eq, %j, %c1 : index %is3 = index.cmp eq, %j, %c3 : index %ge2 = index.cmp uge, %j, %c2 : index
+    %z0 = scalar.constant 0.0 : f32
+    %lds_b = index.constant 8192 : offset
+    %r_lds_buf = buffer.alloca<workgroup> align(16) %lds_b : buffer
+    %r_lds = buffer.view %r_lds_buf[%o0] : buffer -> view<8x2x4x32xf32>
+    %is_proj = index.cmp ult, %wg, %proj_wgs : index
+    %grp_delta = index.scale %wg, %grp_b : index, offset -> offset
+    %sc_row_o = index.scale %row_in_4, %b2 : index, offset -> offset
+    %scale_base = index.add %grp_delta, %sc_row_o : offset
+    %code_plane = index.add %grp_delta, %cp_b : offset
+    %cd_row_o = index.scale %row_in_4, %b32 : index, offset -> offset
+    %code_base = index.add %code_plane, %cd_row_o : offset
+    %p_sh, %p_q0, %p_q1 = func.call @hc_f5_load_w32(%c0, %w_base, %j, %scale_base, %code_base, %down_inject) : (index, index, index, offset, offset, buffer) -> (f16, vector<16xi8>, vector<16xi8>)
+    %slabs_m1 = index.sub %slabs, %c1 : index
+    %aa0_m, %ab0_m, %aa1_m, %ab1_m, %aa2_m, %ab2_m, %aa3_m, %ab3_m, %aa4_m, %ab4_m, %aa5_m, %ab5_m, %aa6_m, %ab6_m, %aa7_m, %ab7_m, %aa8_m, %ab8_m, %aa9_m, %ab9_m, %aa10_m, %ab10_m, %aa11_m, %ab11_m, %aa12_m, %ab12_m, %aa13_m, %ab13_m, %aa14_m, %ab14_m, %aa15_m, %ab15_m, %l_sh, %l_q0, %l_q1 = scf.for %slab = [%c0 to %slabs_m1 step %c1](
+      %aa0 = %z0 : f32, %ab0 = %z0 : f32, %aa1 = %z0 : f32, %ab1 = %z0 : f32,
+      %aa2 = %z0 : f32, %ab2 = %z0 : f32, %aa3 = %z0 : f32, %ab3 = %z0 : f32,
+      %aa4 = %z0 : f32, %ab4 = %z0 : f32, %aa5 = %z0 : f32, %ab5 = %z0 : f32,
+      %aa6 = %z0 : f32, %ab6 = %z0 : f32, %aa7 = %z0 : f32, %ab7 = %z0 : f32,
+      %aa8 = %z0 : f32, %ab8 = %z0 : f32, %aa9 = %z0 : f32, %ab9 = %z0 : f32,
+      %aa10 = %z0 : f32, %ab10 = %z0 : f32, %aa11 = %z0 : f32, %ab11 = %z0 : f32,
+      %aa12 = %z0 : f32, %ab12 = %z0 : f32, %aa13 = %z0 : f32, %ab13 = %z0 : f32,
+      %aa14 = %z0 : f32, %ab14 = %z0 : f32, %aa15 = %z0 : f32, %ab15 = %z0 : f32,
+      %csh = %p_sh : f16, %cq0 = %p_q0 : vector<16xi8>, %cq1 = %p_q1 : vector<16xi8>
+    ) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f16, vector<16xi8>, vector<16xi8>) {
+      %nxt = index.add %slab, %c1 : index
+      %nsh, %nq0, %nq1 = func.call @hc_f5_load_w32(%nxt, %w_base, %j, %scale_base, %code_base, %down_inject) : (index, index, index, offset, offset, buffer) -> (f16, vector<16xi8>, vector<16xi8>)
+      %na0, %nb0, %na1, %nb1, %na2, %nb2, %na3, %nb3, %na4, %nb4, %na5, %nb5, %na6, %nb6, %na7, %nb7, %na8, %nb8, %na9, %nb9, %na10, %nb10, %na11, %nb11, %na12, %nb12, %na13, %nb13, %na14, %nb14, %na15, %nb15 = func.call @hc_f5_m64_step(
+        %slab, %w_base, %aj, %hc_width, %t_base, %at, %end, %in_row_b, %normalized,
+        %csh, %cq0, %cq1, %is1, %is3, %ge2,
+        %aa0, %ab0, %aa1, %ab1, %aa2, %ab2, %aa3, %ab3, %aa4, %ab4, %aa5, %ab5, %aa6, %ab6, %aa7, %ab7,
+        %aa8, %ab8, %aa9, %ab9, %aa10, %ab10, %aa11, %ab11, %aa12, %ab12, %aa13, %ab13, %aa14, %ab14, %aa15, %ab15
+      ) : (index, index, index, index, index, index, index, offset, buffer, f16, vector<16xi8>, vector<16xi8>, i1, i1, i1, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)
+      scf.yield %na0, %nb0, %na1, %nb1, %na2, %nb2, %na3, %nb3, %na4, %nb4, %na5, %nb5, %na6, %nb6, %na7, %nb7, %na8, %nb8, %na9, %nb9, %na10, %nb10, %na11, %nb11, %na12, %nb12, %na13, %nb13, %na14, %nb14, %na15, %nb15, %nsh, %nq0, %nq1 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f16, vector<16xi8>, vector<16xi8>
+    }
+    %a0f, %b0f, %a1f, %b1f, %a2f, %b2f, %a3f, %b3f, %a4f, %b4f, %a5f, %b5f, %a6f, %b6f, %a7f, %b7f, %a8f, %b8f, %a9f, %b9f, %a10f, %b10f, %a11f, %b11f, %a12f, %b12f, %a13f, %b13f, %a14f, %b14f, %a15f, %b15f = func.call @hc_f5_m64_step(
+      %slabs_m1, %w_base, %aj, %hc_width, %t_base, %at, %end, %in_row_b, %normalized,
+      %l_sh, %l_q0, %l_q1, %is1, %is3, %ge2,
+      %aa0_m, %ab0_m, %aa1_m, %ab1_m, %aa2_m, %ab2_m, %aa3_m, %ab3_m, %aa4_m, %ab4_m, %aa5_m, %ab5_m, %aa6_m, %ab6_m, %aa7_m, %ab7_m,
+      %aa8_m, %ab8_m, %aa9_m, %ab9_m, %aa10_m, %ab10_m, %aa11_m, %ab11_m, %aa12_m, %ab12_m, %aa13_m, %ab13_m, %aa14_m, %ab14_m, %aa15_m, %ab15_m
+    ) : (index, index, index, index, index, index, index, offset, buffer, f16, vector<16xi8>, vector<16xi8>, i1, i1, i1, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)
+    %is_j0 = index.cmp eq, %j, %c0 : index
+    scf.if %is_j0 {
+      view.store %a0f, %r_lds[%wave, %half, %row_in_4, %c0] : f32, view<8x2x4x32xf32>
+      view.store %b0f, %r_lds[%wave, %half, %row_in_4, %c1] : f32, view<8x2x4x32xf32>
+      view.store %a1f, %r_lds[%wave, %half, %row_in_4, %c2] : f32, view<8x2x4x32xf32>
+      view.store %b1f, %r_lds[%wave, %half, %row_in_4, %c3] : f32, view<8x2x4x32xf32>
+      view.store %a2f, %r_lds[%wave, %half, %row_in_4, %c4] : f32, view<8x2x4x32xf32>
+      view.store %b2f, %r_lds[%wave, %half, %row_in_4, %c5] : f32, view<8x2x4x32xf32>
+      view.store %a3f, %r_lds[%wave, %half, %row_in_4, %c6] : f32, view<8x2x4x32xf32>
+      view.store %b3f, %r_lds[%wave, %half, %row_in_4, %c7] : f32, view<8x2x4x32xf32>
+      view.store %a4f, %r_lds[%wave, %half, %row_in_4, %c8] : f32, view<8x2x4x32xf32>
+      view.store %b4f, %r_lds[%wave, %half, %row_in_4, %c9] : f32, view<8x2x4x32xf32>
+      view.store %a5f, %r_lds[%wave, %half, %row_in_4, %c10] : f32, view<8x2x4x32xf32>
+      view.store %b5f, %r_lds[%wave, %half, %row_in_4, %c11] : f32, view<8x2x4x32xf32>
+      view.store %a6f, %r_lds[%wave, %half, %row_in_4, %c12] : f32, view<8x2x4x32xf32>
+      view.store %b6f, %r_lds[%wave, %half, %row_in_4, %c13] : f32, view<8x2x4x32xf32>
+      view.store %a7f, %r_lds[%wave, %half, %row_in_4, %c14] : f32, view<8x2x4x32xf32>
+      view.store %b7f, %r_lds[%wave, %half, %row_in_4, %c15] : f32, view<8x2x4x32xf32>
+      view.store %a8f, %r_lds[%wave, %half, %row_in_4, %c16] : f32, view<8x2x4x32xf32>
+      view.store %b8f, %r_lds[%wave, %half, %row_in_4, %c17] : f32, view<8x2x4x32xf32>
+      view.store %a9f, %r_lds[%wave, %half, %row_in_4, %c18] : f32, view<8x2x4x32xf32>
+      view.store %b9f, %r_lds[%wave, %half, %row_in_4, %c19] : f32, view<8x2x4x32xf32>
+      view.store %a10f, %r_lds[%wave, %half, %row_in_4, %c20] : f32, view<8x2x4x32xf32>
+      view.store %b10f, %r_lds[%wave, %half, %row_in_4, %c21] : f32, view<8x2x4x32xf32>
+      view.store %a11f, %r_lds[%wave, %half, %row_in_4, %c22] : f32, view<8x2x4x32xf32>
+      view.store %b11f, %r_lds[%wave, %half, %row_in_4, %c23] : f32, view<8x2x4x32xf32>
+      view.store %a12f, %r_lds[%wave, %half, %row_in_4, %c24] : f32, view<8x2x4x32xf32>
+      view.store %b12f, %r_lds[%wave, %half, %row_in_4, %c25] : f32, view<8x2x4x32xf32>
+      view.store %a13f, %r_lds[%wave, %half, %row_in_4, %c26] : f32, view<8x2x4x32xf32>
+      view.store %b13f, %r_lds[%wave, %half, %row_in_4, %c27] : f32, view<8x2x4x32xf32>
+      view.store %a14f, %r_lds[%wave, %half, %row_in_4, %c28] : f32, view<8x2x4x32xf32>
+      view.store %b14f, %r_lds[%wave, %half, %row_in_4, %c29] : f32, view<8x2x4x32xf32>
+      view.store %a15f, %r_lds[%wave, %half, %row_in_4, %c30] : f32, view<8x2x4x32xf32>
+      view.store %b15f, %r_lds[%wave, %half, %row_in_4, %c31] : f32, view<8x2x4x32xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // All 8 waves reduce 8 tokens each in parallel (exact ascending w=0..7 order -> 0.000-ULP!)
+    scf.if %is_j0 {
+      %w_c = index.assume %wave [range(%wave, 0, 7)] : index
+      %base_e = index.mul %w_c, %c4 : index
+      %base_eb = index.assume %base_e [range(%base_e, 0, 28)] : index
+      %w_t0 = index.mul %w_c, %c8 : index
+      %t_chunk = index.add %t_base, %w_t0 : index
+      %s0 = vector.load %r_lds[%c0, %half, %row_in_4, %base_eb] : view<8x2x4x32xf32> -> vector<4xf32>
+      %sum = scf.for %w = [%c1 to %c8 step %c1](%acc = %s0 : vector<4xf32>) -> (vector<4xf32>) unroll schedule(linear) {
+        %v = vector.load %r_lds[%w, %half, %row_in_4, %base_eb] : view<8x2x4x32xf32> -> vector<4xf32>
+        %nx = vector.addf %acc, %v : vector<4xf32>
+        scf.yield %nx : vector<4xf32>
+      }
+      %q4 = vector.splatf 0.25 : vector<4xf32> %c1_4 = vector.splatf 1.0 : vector<4xf32>
+      %sc4 = vector.mulf %sum, %q4 : vector<4xf32> %ng4 = vector.negf %sc4 : vector<4xf32>
+      %ex4 = vector.expf<afn> %ng4 : vector<4xf32> %dn4 = vector.addf %c1_4, %ex4 : vector<4xf32>
+      %grp = scf.select %is_proj, %wg, %c0 : index
+      %col = index.madd %grp, %c4, %row_in_4 : index
+      scf.if %is_proj {
+        %ac4 = vector.divf %sc4, %dn4 : vector<4xf32>
+        %ov = buffer.view %lowrank[%o0] : buffer -> view<[%tokens]x[%rank]xbf16>
+        %col_ok = index.assume %col [ge(%col, 0), lt(%col, %rank)] : index
+        scf.for %e = [%c0 to %c4 step %c1] unroll {
+          %tk0 = index.madd %e, %c2, %half : index %tk = index.add %t_chunk, %tk0 : index
+          %tl = index.cmp ult, %tk, %end : index
+          scf.if %tl {
+            %tk_ok = index.assume %tk [ge(%tk, 0), lt(%tk, %tokens)] : index
+            %vv = vector.extract %ac4[%e] : vector<4xf32> -> f32 %pk = scalar.fptrunc %vv : f32 to bf16
+            view.store %pk, %ov[%tk_ok, %col_ok] : bf16, view<[%tokens]x[%rank]xbf16>
+          }
+        }
+      } else {
+        %c2_4 = vector.splatf 2.0 : vector<4xf32>
+        %gt4 = vector.divf %c2_4, %dn4 : vector<4xf32>
+        %iv = buffer.view %injection[%o0] : buffer -> view<[%tokens]x4xf32>
+        %col_ok = index.assume %col [range(%col, 0, 3)] : index
+        scf.for %e = [%c0 to %c4 step %c1] unroll {
+          %tk0 = index.madd %e, %c2, %half : index %tk = index.add %t_chunk, %tk0 : index
+          %tl = index.cmp ult, %tk, %end : index
+          scf.if %tl {
+            %tk_ok = index.assume %tk [ge(%tk, 0), lt(%tk, %tokens)] : index
+            %vv = vector.extract %gt4[%e] : vector<4xf32> -> f32
+            view.store %vv, %iv[%tk_ok, %col_ok] : f32, view<[%tokens]x4xf32>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}

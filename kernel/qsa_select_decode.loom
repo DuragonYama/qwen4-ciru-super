@@ -822,11 +822,15 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
   %budget = index.mul %units, %groups_per_unit : index
   %has_rows = index.cmp ugt, %tile_rows, %c0 : index
   %c16_sp = index.constant 16 : index
+  %c32_sp = index.constant 32 : index
   %multi_span = index.cmp ugt, %tile_rows, %c8 : index
   %wide_span = index.cmp ugt, %tile_rows, %c16_sp : index
+  %xwide_span = index.cmp ugt, %tile_rows, %c32_sp : index
   %c4_spans = index.min %spans, %c4 : index
   %c8_spans = index.min %spans, %c8 : index
-  %hi_spans = scf.select %wide_span, %c8_spans, %c4_spans : index
+  %c16_spans = index.min %spans, %c16_sp : index
+  %hi_spans_0 = scf.select %wide_span, %c8_spans, %c4_spans : index
+  %hi_spans = scf.select %xwide_span, %c16_spans, %hi_spans_0 : index
   %active_spans = scf.select %multi_span, %hi_spans, %c1 : index
   %span_workers = scf.select %has_rows, %active_spans, %c0 : index
   %span_divisor = index.max %span_workers, %c1 : index
@@ -869,7 +873,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
   %physical_blocks = index.div %pool, %c4 : index
   %outputs = buffer.view %scores[%origin] : buffer -> view<[%query_capacity]x[%blocks]xf32>
   %gblocks = index.div %blocks, %c8 : index
-  %gmax_out = buffer.view %gmax_buf[%origin] : buffer -> view<32x[%gblocks]xf32>
+  %gmax_out = buffer.view %gmax_buf[%origin] : buffer -> view<64x[%gblocks]xf32>
   %thread = kernel.workitem.id<x> : index
   %lane = kernel.subgroup.lane.id : index
   %wave = kernel.subgroup.id : index
@@ -956,7 +960,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rqv_0 = index.sub %tok_0, %query_begin : index
           %rq_s_0 = scf.select %lq_0, %rqv_0, %c0 : index
           %rq_0 = index.assume %rq_s_0 [ge(%rq_s_0, 0), lt(%rq_s_0, %query_capacity)] : index
-          %rq_gm_0 = index.assume %rq_s_0 [range(%rq_s_0, 0, 31)] : index
+          %rq_gm_0 = index.assume %rq_s_0 [range(%rq_s_0, 0, 63)] : index
           %tok_1 = index.add %phase_begin, %c1 : index
           %lq_1 = index.cmp ult, %tok_1, %ie : index
           %rt_1 = index.sub %tok_1, %span_begin : index
@@ -970,7 +974,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rqv_1 = index.sub %tok_1, %query_begin : index
           %rq_s_1 = scf.select %lq_1, %rqv_1, %c0 : index
           %rq_1 = index.assume %rq_s_1 [ge(%rq_s_1, 0), lt(%rq_s_1, %query_capacity)] : index
-          %rq_gm_1 = index.assume %rq_s_1 [range(%rq_s_1, 0, 31)] : index
+          %rq_gm_1 = index.assume %rq_s_1 [range(%rq_s_1, 0, 63)] : index
           %tok_2 = index.add %phase_begin, %c2 : index
           %lq_2 = index.cmp ult, %tok_2, %ie : index
           %rt_2 = index.sub %tok_2, %span_begin : index
@@ -984,7 +988,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rqv_2 = index.sub %tok_2, %query_begin : index
           %rq_s_2 = scf.select %lq_2, %rqv_2, %c0 : index
           %rq_2 = index.assume %rq_s_2 [ge(%rq_s_2, 0), lt(%rq_s_2, %query_capacity)] : index
-          %rq_gm_2 = index.assume %rq_s_2 [range(%rq_s_2, 0, 31)] : index
+          %rq_gm_2 = index.assume %rq_s_2 [range(%rq_s_2, 0, 63)] : index
           %tok_3 = index.add %phase_begin, %c3 : index
           %lq_3 = index.cmp ult, %tok_3, %ie : index
           %rt_3 = index.sub %tok_3, %span_begin : index
@@ -998,7 +1002,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rqv_3 = index.sub %tok_3, %query_begin : index
           %rq_s_3 = scf.select %lq_3, %rqv_3, %c0 : index
           %rq_3 = index.assume %rq_s_3 [ge(%rq_s_3, 0), lt(%rq_s_3, %query_capacity)] : index
-          %rq_gm_3 = index.assume %rq_s_3 [range(%rq_s_3, 0, 31)] : index
+          %rq_gm_3 = index.assume %rq_s_3 [range(%rq_s_3, 0, 63)] : index
           scf.for %key_group = [%key_worker to %key_groups step %key_workers] {
             %key_begin = index.mul %key_group, %key_tile : index
             %pb_b1 = index.add %key_begin, %c16 : index
@@ -1086,7 +1090,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
               %m1_0 = scalar.maxnumf %m2_0, %gm1_0 : f32
               %gpub_0 = scalar.andi %lk_0, %is_gld : i1
               scf.if %gpub_0 {
-                view.store %m1_0, %gmax_out[%rq_gm_0, %gidx] : f32, view<32x[%gblocks]xf32>
+                view.store %m1_0, %gmax_out[%rq_gm_0, %gidx] : f32, view<64x[%gblocks]xf32>
               }
             }
             %p0_1 = vector.extract %positive[2] : vector<8xf32> -> f32
@@ -1110,7 +1114,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
               %m1_1 = scalar.maxnumf %m2_1, %gm1_1 : f32
               %gpub_1 = scalar.andi %lk_1, %is_gld : i1
               scf.if %gpub_1 {
-                view.store %m1_1, %gmax_out[%rq_gm_1, %gidx] : f32, view<32x[%gblocks]xf32>
+                view.store %m1_1, %gmax_out[%rq_gm_1, %gidx] : f32, view<64x[%gblocks]xf32>
               }
             }
             %p0_2 = vector.extract %positive[4] : vector<8xf32> -> f32
@@ -1134,7 +1138,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
               %m1_2 = scalar.maxnumf %m2_2, %gm1_2 : f32
               %gpub_2 = scalar.andi %lk_2, %is_gld : i1
               scf.if %gpub_2 {
-                view.store %m1_2, %gmax_out[%rq_gm_2, %gidx] : f32, view<32x[%gblocks]xf32>
+                view.store %m1_2, %gmax_out[%rq_gm_2, %gidx] : f32, view<64x[%gblocks]xf32>
               }
             }
             %p0_3 = vector.extract %positive[6] : vector<8xf32> -> f32
@@ -1158,7 +1162,7 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
               %m1_3 = scalar.maxnumf %m2_3, %gm1_3 : f32
               %gpub_3 = scalar.andi %lk_3, %is_gld : i1
               scf.if %gpub_3 {
-                view.store %m1_3, %gmax_out[%rq_gm_3, %gidx] : f32, view<32x[%gblocks]xf32>
+                view.store %m1_3, %gmax_out[%rq_gm_3, %gidx] : f32, view<64x[%gblocks]xf32>
               }
             }
             kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)

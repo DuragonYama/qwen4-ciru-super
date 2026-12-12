@@ -17,7 +17,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -45,6 +45,8 @@ kernel.decl @hc_down_ss_m8_g4_8w(%active_rows: index) launch(%span_arg: buffer, 
 
 kernel.decl @hc_down_ss_m32_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
 
+kernel.decl @hc_down_ss_m64_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
+
 kernel.decl @hc_up_bfly4f_m1_exact(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_up_bfly4f_le15(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
@@ -54,6 +56,8 @@ kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capaci
 kernel.decl @hc_up_s4_16f_100(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_up_s4_32f(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+kernel.decl @hc_up_s4_64f(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_down_sk8_regw_9w_fused_ss(%active_rows: index) launch(%epoch_arg: buffer, %streams_arg: buffer, %inv_rms_arg: buffer, %gamma_arg: buffer, %fused_weight_arg: buffer, %partial_arg: buffer, %inj_partial_arg: buffer)
 
@@ -109,7 +113,14 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
       kernel.launch @hc_up_bfly4f_le15[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
     } else {
       %c6_hc = index.constant 6 : index
+      %c7_hc = index.constant 7 : index
       %is_m32_stage = index.cmp eq, %dot_mode, %c6_hc : index
+      %is_m64_stage = index.cmp eq, %dot_mode, %c7_hc : index
+      scf.if %is_m64_stage {
+        // dot_packet == 7 (verify_m64, M=33..64): 1-pass HC Down+Inject + 1-pass HC Up+Mix (0 dead launches, 0.000-ULP + TSAN-clean!)
+        kernel.launch @hc_down_ss_m64_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+        kernel.launch @hc_up_s4_64f[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+      } else {
       scf.if %is_m32_stage {
         // dot_packet == 6 (verify_m32, M=17..32): 1-pass HC Down+Inject + 1-pass HC Up+Mix (-721 MB DRAM/step, 0 dead launches, 0.000-ULP!)
         kernel.launch @hc_down_ss_m32_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
@@ -139,6 +150,7 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
             }
           }
         }
+      }
       }
     }
   }

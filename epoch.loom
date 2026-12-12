@@ -15,7 +15,7 @@ func.decl pure @flash_next_dflash_features_origin(%tokens: index) -> (offset)
 
 kernel.decl @dflash_tap_hc_mean(%workload_count: index) launch(%tap_slot: index, %epoch: buffer, %residual: buffer, %features: buffer)
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -88,11 +88,13 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
   %m16_mode = index.constant 4 : index
   %le8_mode = index.constant 5 : index
   %m32_mode = index.constant 6 : index
+  %m64_mode = index.constant 7 : index
   %short_packet = index.cmp ne, %mode, %c0 : index
   %le4_packet = index.cmp eq, %mode, %le4_mode : index
   %m16_packet = index.cmp eq, %mode, %m16_mode : index
   %le8_packet = index.cmp eq, %mode, %le8_mode : index
   %m32_packet = index.cmp eq, %mode, %m32_mode : index
+  %m64_packet = index.cmp eq, %mode, %m64_mode : index
   %is_wide_stage = index.cmp ne, %wide_mode, %c0 : index
   // Mode 2 recordings serve only one-token packets (one span): every count is a
   // constant, so the multi-row routes and their zero-workgroup launches vanish.
@@ -123,19 +125,25 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
             %m32_wc = index.assume %live_workload_count [range(%live_workload_count, 0, 32)] : index
             scf.yield %m32_wc : index
           } else {
-            %other_wc = scf.if %short_packet -> (index) {
-              %short_workload_count = index.assume %live_workload_count [range(%live_workload_count, 1, 15)] : index
-              scf.yield %short_workload_count : index
+            %m64_or_other_wc = scf.if %m64_packet -> (index) {
+              %m64_wc = index.assume %live_workload_count [range(%live_workload_count, 0, 64)] : index
+              scf.yield %m64_wc : index
             } else {
-              %wide_bounded = scf.if %is_wide_stage -> (index) {
-                %wide_wc = index.assume %live_workload_count [range(%live_workload_count, 128, %tokens)] : index
-                scf.yield %wide_wc : index
+              %other_wc = scf.if %short_packet -> (index) {
+                %short_workload_count = index.assume %live_workload_count [range(%live_workload_count, 1, 15)] : index
+                scf.yield %short_workload_count : index
               } else {
-                scf.yield %live_workload_count : index
+                %wide_bounded = scf.if %is_wide_stage -> (index) {
+                  %wide_wc = index.assume %live_workload_count [range(%live_workload_count, 128, %tokens)] : index
+                  scf.yield %wide_wc : index
+                } else {
+                  scf.yield %live_workload_count : index
+                }
+                scf.yield %wide_bounded : index
               }
-              scf.yield %wide_bounded : index
+              scf.yield %other_wc : index
             }
-            scf.yield %other_wc : index
+            scf.yield %m64_or_other_wc : index
           }
           scf.yield %m32_or_other_wc : index
         }
@@ -161,13 +169,19 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
             %le16_span_count = index.assume %live_span_count [range(%live_span_count, 0, 16)] : index
             scf.yield %le16_span_count : index
           } else {
-            %other_sc = scf.if %short_packet -> (index) {
-              %short_span_count = index.assume %live_span_count [range(%live_span_count, 1, 15)] : index
-              scf.yield %short_span_count : index
+            %m64_or_other_sc = scf.if %m64_packet -> (index) {
+              %le32_span_count = index.assume %live_span_count [range(%live_span_count, 0, 32)] : index
+              scf.yield %le32_span_count : index
             } else {
-              scf.yield %live_span_count : index
+              %other_sc = scf.if %short_packet -> (index) {
+                %short_span_count = index.assume %live_span_count [range(%live_span_count, 1, 15)] : index
+                scf.yield %short_span_count : index
+              } else {
+                scf.yield %live_span_count : index
+              }
+              scf.yield %other_sc : index
             }
-            scf.yield %other_sc : index
+            scf.yield %m64_or_other_sc : index
           }
           scf.yield %m1632_or_other_sc : index
         }

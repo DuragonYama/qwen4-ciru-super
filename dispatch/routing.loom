@@ -2,11 +2,13 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 
 kernel.decl @q4_route_c8_le4(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
 
 kernel.decl @q4_route_wmma_small(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+
+kernel.decl @q4_route_wmma_m64(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
 
 kernel.decl @q4_route_matrix(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
 
@@ -22,13 +24,20 @@ command.def public @route_project(%workload_count: index) launch(%span_arg: buff
     // dot_packet != 0 (M<=16): 0 dead @q4_route_matrix launches!
     // dot_packet == 2|3 (M<=4, 0-LDS shared_le15): 88-VGPR 512B-coalesced @q4_route_c8_le4 (+37-50% faster!)
     // dot_packet == 1|4 (M=5..16, 9KiB-LDS shared_m9_16): 8KiB-LDS @q4_route_wmma_small (0 WGP LDS contention!)
+    %c7_rt = index.constant 7 : index
     %is_dp2 = index.cmp eq, %dp, %c2 : index
     %is_dp3 = index.cmp eq, %dp, %c3 : index
+    %is_dp7 = index.cmp eq, %dp, %c7_rt : index
     %is_le4 = scalar.ori %is_dp2, %is_dp3 : i1
     scf.if %is_le4 {
       kernel.launch @q4_route_c8_le4[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
     } else {
-      kernel.launch @q4_route_wmma_small[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+      scf.if %is_dp7 {
+        // dot_packet == 7 (verify_m64, M=33..64): 1-pass 4x16 M-tile @q4_route_wmma_m64 (-123 MB/step, 0.000-ULP!)
+        kernel.launch @q4_route_wmma_m64[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @q4_route_wmma_small[%workload_count](%span_arg, %input_arg, %route_weight_arg, %shared_weight_arg, %logits_arg, %gate_arg) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+      }
     }
   } else {
     %small_rows, %matrix_rows = func.call pure @q4_route_rows(%workload_count) : (index) -> (index, index)

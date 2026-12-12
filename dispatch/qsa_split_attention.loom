@@ -5,7 +5,7 @@
 config.decl @flash_next.heads : %value: index where [range(%value, 4, 64), multiple_of(%value, 4)]
 config.decl @flash_next.kv_heads : %value: index where [range(%value, 1, 32)]
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
 kernel.decl @qsa_attention_merge(%query_count: index) launch(%span: buffer, %query_gate: buffer, %partial_buffer: buffer, %output: buffer)
@@ -33,17 +33,20 @@ command.def public @qsa_split_attention(%query_count: index, %maximum_queries: i
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
   %c8 = index.constant 8 : index
   %is_single_pkt = index.cmp eq, %dot_pkt, %c2 : index
   %is_le4_pkt = index.cmp eq, %dot_pkt, %c3 : index
   %is_m32_pkt = index.cmp eq, %dot_pkt, %c6 : index
+  %is_m64_pkt = index.cmp eq, %dot_pkt, %c7 : index
+  %is_m32_or_64 = scalar.ori %is_m32_pkt, %is_m64_pkt : i1
   %is_gen_pkt = index.cmp eq, %dot_pkt, %c0 : index
   %is_wide = index.cmp ne, %wide_st, %c0 : index
   %q_per_kv_top = index.div %q_heads, %kv_heads : index
   %is_gqa8_top = index.cmp eq, %q_per_kv_top, %c8 : index
-  %use_p4_m32 = scalar.andi %is_m32_pkt, %is_gqa8_top : i1
+  %use_p4_m32 = scalar.andi %is_m32_or_64, %is_gqa8_top : i1
   scf.if %use_p4_m32 {
-    // dot_packet == 6 (verify_m32, M=17..32): 4-part split-K (4x smaller partials: 4128 B/head -> -127 MB/step!)
+    // dot_packet == 6|7 (verify_m32/m64, M=17..64): 4-part split-K (4x smaller partials: 4128 B/head -> -127/-254 MB/step!)
     %head_partial_bytes_p4 = index.constant 4128 : offset
     %partial_row_bytes_p4 = index.scale %q_heads, %head_partial_bytes_p4 : index, offset -> offset
     %partial_bytes_p4 = index.scale %maximum_queries, %partial_row_bytes_p4 : index, offset -> offset

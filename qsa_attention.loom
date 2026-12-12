@@ -13,7 +13,7 @@ kernel.decl @qsa_wmma_packed_prefill(%query_count: index) launch(%key_origin: of
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -101,6 +101,7 @@ kernel.decl @g4_h256_f16_pack(%active_rows: index, %cols: index) launch(%cols_ar
 kernel.decl @g4_dense_dec(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m32(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_m64(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_prefill_f16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xf_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 
 kernel.decl @qsa_fused_attn_k_append(%workload_count: index) launch(%key_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %k_weight: buffer, %k_norm: buffer, %arena: buffer)
@@ -331,32 +332,40 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
   %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
   %dot_packet = config.get @flash_next.dot_packet : index
   %is_dot_stage = index.cmp ne, %dot_packet, %empty_count : index
-  %narrow_score_limit = index.constant 32 : index
+  %narrow_score_limit = index.constant 64 : index
   %small_cap = index.cmp ule, %tokens, %narrow_score_limit : index
   %stage_is_narrow = scalar.ori %is_dot_stage, %small_cap : i1
-  // 8-block group-max scratch for narrow decode/verify (<=32 rows):
-  // 32 rows * (context_capacity / 32) * 4 B = 4 * context_capacity B (1 MiB @ 256k).
-  %gmax_row_bytes = index.constant 4 : offset
+  // 8-block group-max scratch for narrow decode/verify (<=64 rows):
+  // 64 rows * (context_capacity / 32) * 4 B = 8 * context_capacity B (2 MiB @ 256k).
+  %gmax_row_bytes = index.constant 8 : offset
   %gmax_bytes = index.scale %capacity, %gmax_row_bytes : index, offset -> offset
   %gmax_buf = buffer.alloca<global> align(256) %gmax_bytes : buffer
   %query_zero = index.constant 0 : index
-  %matrix_threshold = index.constant 33 : index
+  %matrix_threshold = index.constant 65 : index
   %matrix_cohort = index.cmp uge, %workload_count, %matrix_threshold : index
   %q_c4 = index.constant 4 : index
   %q_c16 = index.constant 16 : index
   %q_c32 = index.constant 32 : index
+  %q_c64 = index.constant 64 : index
   %q_is_le4 = index.cmp ule, %workload_count, %q_c4 : index
   %q_gt4 = index.cmp ugt, %workload_count, %q_c4 : index
   %q_le16 = index.cmp ule, %workload_count, %q_c16 : index
   %q_gt16 = index.cmp ugt, %workload_count, %q_c16 : index
   %q_le32 = index.cmp ule, %workload_count, %q_c32 : index
+  %q_gt32 = index.cmp ugt, %workload_count, %q_c32 : index
+  %q_le64 = index.cmp ule, %workload_count, %q_c64 : index
   %q_is_5_16 = scalar.andi %q_gt4, %q_le16 : i1
   %q_is_17_32 = scalar.andi %q_gt16, %q_le32 : i1
-  %q_is_mat = index.cmp ugt, %workload_count, %q_c32 : index
+  %q_is_33_64 = scalar.andi %q_gt32, %q_le64 : i1
+  %q_is_mat = index.cmp ugt, %workload_count, %q_c64 : index
   %q_r4 = scf.select %q_is_le4, %workload_count, %plain : index
   %q_r16 = scf.select %q_is_5_16, %workload_count, %plain : index
   %q_r32 = scf.select %q_is_17_32, %workload_count, %plain : index
+  %q_r64 = scf.select %q_is_33_64, %workload_count, %plain : index
   %q_rm = scf.select %q_is_mat, %workload_count, %plain : index
+  %q_tok_gt16 = index.cmp ugt, %tokens, %q_c16 : index
+  %q_tok_gt32 = index.cmp ugt, %tokens, %q_c32 : index
+  %q_tok_gt64 = index.cmp ugt, %tokens, %q_c64 : index
   // Compile-time stage_is_narrow (dot_packet != 0: single/short_verify 1..31 rows):
   // overlap disjoint (index_q + prepare_queries + regq + select_narrow pruned8)
   // concurrently with (attn_q + prepare_queries) — 2 score/select launches/layer
@@ -386,16 +395,25 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
           %xsc_n = buffer.alloca<global> align(256) %xsc_b_n : buffer
           %xf_n = buffer.alloca<global> align(256) %xf_b_n : buffer
           %query_weight = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<8683520xi8>
-          %q_q8_n = scf.select %q_le32, %workload_count, %plain : index
+          %q_q8_n = scf.select %q_le64, %workload_count, %plain : index
           command.concurrent {
             kernel.launch @g4_h256_q8_pack[%q_q8_n, %hidden_width](%hidden_width, %span, %input, %xq_n, %xsc_n) : [index, index](index, buffer, buffer, buffer, buffer)
-            kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_n) : [index, index](index, buffer, buffer, buffer)
+            scf.if %q_tok_gt64 {
+              kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_n) : [index, index](index, buffer, buffer, buffer)
+            }
           }
           command.concurrent {
             kernel.launch @g4_dense_dec[%q_r4, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
             kernel.launch @g4_dense_m16[%q_r16, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+            scf.if %q_tok_gt16 {
+              kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+            }
+            scf.if %q_tok_gt32 {
+              kernel.launch @g4_dense_m64[%q_r64, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+            }
+            scf.if %q_tok_gt64 {
+              kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+            }
           }
         scf.if %mixed {
           scf.if %remapped {
@@ -418,10 +436,12 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
       %xsc_e = buffer.alloca<global> align(256) %xsc_b_e : buffer
       %xf_e = buffer.alloca<global> align(256) %xf_b_e : buffer
       %query_weight_e = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<8683520xi8>
-      %q_q8_e = scf.select %q_le32, %workload_count, %plain : index
+      %q_q8_e = scf.select %q_le64, %workload_count, %plain : index
       command.concurrent {
         kernel.launch @g4_h256_q8_pack[%q_q8_e, %hidden_width](%hidden_width, %span, %input, %xq_e, %xsc_e) : [index, index](index, buffer, buffer, buffer, buffer)
-        kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_e) : [index, index](index, buffer, buffer, buffer)
+        scf.if %q_tok_gt64 {
+          kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_e) : [index, index](index, buffer, buffer, buffer)
+        }
         kernel.launch @flash_next_prefetch[%index_prepare_chunks](%c0_chunk, %query_weight_e, %sink) : [index](index, view<8683520xi8>, buffer)
         command.serial {
           scf.if %mixed {
@@ -438,8 +458,15 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
       command.concurrent {
         kernel.launch @g4_dense_dec[%q_r4, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_e, %xsc_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
         kernel.launch @g4_dense_m16[%q_r16, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_e, %xsc_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-        kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_e, %xsc_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-        kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+        scf.if %q_tok_gt16 {
+          kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_e, %xsc_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+        }
+        scf.if %q_tok_gt32 {
+          kernel.launch @g4_dense_m64[%q_r64, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_e, %xsc_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+        }
+        scf.if %q_tok_gt64 {
+          kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_e, %query_weight_e, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+        }
       }
       scf.if %mixed {
         scf.if %remapped {
@@ -533,16 +560,25 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
     %ao_sc = buffer.alloca<global> align(256) %ao_sc_b : buffer
     %ao_f = buffer.alloca<global> align(256) %ao_f_b : buffer
     %ow_g4 = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<4333568xi8>
-    %ao_q8 = scf.select %q_le32, %workload_count, %plain : index
+    %ao_q8 = scf.select %q_le64, %workload_count, %plain : index
     command.concurrent {
       kernel.launch @g4_h256_q8_pack[%ao_q8, %output_width](%output_width, %span, %workspace, %ao_q, %ao_sc) : [index, index](index, buffer, buffer, buffer, buffer)
-      kernel.launch @g4_h256_f16_pack[%q_rm, %output_width](%output_width, %span, %workspace, %ao_f) : [index, index](index, buffer, buffer, buffer)
+      scf.if %q_tok_gt64 {
+        kernel.launch @g4_h256_f16_pack[%q_rm, %output_width](%output_width, %span, %workspace, %ao_f) : [index, index](index, buffer, buffer, buffer)
+      }
     }
     command.concurrent {
       kernel.launch @g4_dense_dec[%q_r4, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
       kernel.launch @g4_dense_m16[%q_r16, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      kernel.launch @g4_dense_m32[%q_r32, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      kernel.launch @g4_dense_prefill_f16[%q_rm, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_f, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
+      scf.if %q_tok_gt16 {
+        kernel.launch @g4_dense_m32[%q_r32, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+      }
+      scf.if %q_tok_gt32 {
+        kernel.launch @g4_dense_m64[%q_r64, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+      }
+      scf.if %q_tok_gt64 {
+        kernel.launch @g4_dense_prefill_f16[%q_rm, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_f, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
+      }
     }
   command.return
 }

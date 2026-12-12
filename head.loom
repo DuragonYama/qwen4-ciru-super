@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
 
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
 
@@ -961,9 +961,11 @@ kernel.decl @g4_h256_q8_pack_cap(%active_rows: index) launch(%row_cap: index, %s
 kernel.decl @g4_head_dec(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_head_m16(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_head_m32(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_head_m64(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_head_dec_extrema(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %excl_arg: buffer, %out_arg: buffer, %part_arg: buffer)
 kernel.decl @g4_head_m16_extrema(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %excl_arg: buffer, %out_arg: buffer, %part_arg: buffer)
 kernel.decl @g4_head_m32_extrema(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %excl_arg: buffer, %out_arg: buffer, %part_arg: buffer)
+kernel.decl @g4_head_m64_extrema(%live_rows: index) launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %excl_arg: buffer, %out_arg: buffer, %part_arg: buffer)
 
 command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %expanded: i1) launch(%parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %residual: buffer, %logits: buffer) {
   %rows = func.call pure @flash_next_output_capacity() : () -> (index)
@@ -973,11 +975,18 @@ command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %ex
   %c16_h = index.constant 16 : index
   %c31_h = index.constant 31 : index
   %c32_h = index.constant 32 : index
+  %c63_h = index.constant 63 : index
+  %c64_h = index.constant 64 : index
   %need_m32_pad = index.cmp ugt, %rows, %c16_h : index
+  %need_m64_pad = index.cmp ugt, %rows, %c32_h : index
   %rows_p31 = index.add %rows, %c31_h : index
   %rows_m32_b = index.div %rows_p31, %c32_h : index
   %rows_m32 = index.mul %rows_m32_b, %c32_h : index
-  %x_rows = scf.select %need_m32_pad, %rows_m32, %c16_h : index
+  %rows_p63 = index.add %rows, %c63_h : index
+  %rows_m64_b = index.div %rows_p63, %c64_h : index
+  %rows_m64 = index.mul %rows_m64_b, %c64_h : index
+  %x_rows_32 = scf.select %need_m32_pad, %rows_m32, %c16_h : index
+  %x_rows = scf.select %need_m64_pad, %rows_m64, %x_rows_32 : index
   %hidden_stride = index.constant 4096 : offset
   %hidden_bytes = index.scale %x_rows, %hidden_stride : index, offset -> offset
   %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
@@ -1003,19 +1012,32 @@ command.def @flash_next_project_logits(%live_rows: index, %predictor: index, %ex
     %is_le16_h = index.cmp ule, %live_rows, %c16_h : index
     %is_5_16_h = scalar.andi %gt4_h, %is_le16_h : i1
     %gt16_h = index.cmp ugt, %live_rows, %c16_h : index
+    %is_le32_h = index.cmp ule, %live_rows, %c32_h : index
+    %is_17_32_h = scalar.andi %gt16_h, %is_le32_h : i1
+    %gt32_h = index.cmp ugt, %live_rows, %c32_h : index
     %dec_h_rows = scf.select %is_le4_h, %live_rows, %c0_h : index
     %m16_h_rows = scf.select %is_5_16_h, %live_rows, %c0_h : index
-    %m32_h_rows = scf.select %gt16_h, %live_rows, %c0_h : index
-    scf.if %need_m32_pad {
+    %m32_h_rows = scf.select %is_17_32_h, %live_rows, %c0_h : index
+    %m64_h_rows = scf.select %gt32_h, %live_rows, %c0_h : index
+    scf.if %need_m64_pad {
       command.concurrent {
         kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
         kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
         kernel.launch @g4_head_m32[%m32_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        kernel.launch @g4_head_m64[%m64_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
       }
     } else {
-      command.concurrent {
-        kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
-        kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+      scf.if %need_m32_pad {
+        command.concurrent {
+          kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m32[%m32_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        }
+      } else {
+        command.concurrent {
+          kernel.launch @g4_head_dec[%dec_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m16[%m16_h_rows](%expanded, %rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        }
       }
     }
   }
@@ -1130,11 +1152,18 @@ command.def @flash_next_project_logits_extrema(%live_rows: index) launch(%parame
   %c16_h = index.constant 16 : index
   %c31_h = index.constant 31 : index
   %c32_h = index.constant 32 : index
+  %c63_h = index.constant 63 : index
+  %c64_h = index.constant 64 : index
   %need_m32_pad = index.cmp ugt, %rows, %c16_h : index
+  %need_m64_pad = index.cmp ugt, %rows, %c32_h : index
   %rows_p31 = index.add %rows, %c31_h : index
   %rows_m32_b = index.div %rows_p31, %c32_h : index
   %rows_m32 = index.mul %rows_m32_b, %c32_h : index
-  %x_rows = scf.select %need_m32_pad, %rows_m32, %c16_h : index
+  %rows_p63 = index.add %rows, %c63_h : index
+  %rows_m64_b = index.div %rows_p63, %c64_h : index
+  %rows_m64 = index.mul %rows_m64_b, %c64_h : index
+  %x_rows_32 = scf.select %need_m32_pad, %rows_m32, %c16_h : index
+  %x_rows = scf.select %need_m64_pad, %rows_m64, %x_rows_32 : index
   %hidden_stride = index.constant 4096 : offset
   %hidden_bytes = index.scale %x_rows, %hidden_stride : index, offset -> offset
   %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
@@ -1153,19 +1182,32 @@ command.def @flash_next_project_logits_extrema(%live_rows: index) launch(%parame
   %is_le16_h = index.cmp ule, %live_rows, %c16_h : index
   %is_5_16_h = scalar.andi %gt4_h, %is_le16_h : i1
   %gt16_h = index.cmp ugt, %live_rows, %c16_h : index
+  %is_le32_h = index.cmp ule, %live_rows, %c32_h : index
+  %is_17_32_h = scalar.andi %gt16_h, %is_le32_h : i1
+  %gt32_h = index.cmp ugt, %live_rows, %c32_h : index
   %dec_h_rows = scf.select %is_le4_h, %live_rows, %c0_h : index
   %m16_h_rows = scf.select %is_5_16_h, %live_rows, %c0_h : index
-  %m32_h_rows = scf.select %gt16_h, %live_rows, %c0_h : index
-  scf.if %need_m32_pad {
+  %m32_h_rows = scf.select %is_17_32_h, %live_rows, %c0_h : index
+  %m64_h_rows = scf.select %gt32_h, %live_rows, %c0_h : index
+  scf.if %need_m64_pad {
     command.concurrent {
       kernel.launch @g4_head_dec_extrema[%dec_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
       kernel.launch @g4_head_m16_extrema[%m16_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
       kernel.launch @g4_head_m32_extrema[%m32_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+      kernel.launch @g4_head_m64_extrema[%m64_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
     }
   } else {
-    command.concurrent {
-      kernel.launch @g4_head_dec_extrema[%dec_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
-      kernel.launch @g4_head_m16_extrema[%m16_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+    scf.if %need_m32_pad {
+      command.concurrent {
+        kernel.launch @g4_head_dec_extrema[%dec_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+        kernel.launch @g4_head_m16_extrema[%m16_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+        kernel.launch @g4_head_m32_extrema[%m32_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+      }
+    } else {
+      command.concurrent {
+        kernel.launch @g4_head_dec_extrema[%dec_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+        kernel.launch @g4_head_m16_extrema[%m16_h_rows](%rows, %x_rows, %epoch, %hq_h, %hsc_h, %head_g4, %excluded_ids, %logits, %partials) : [index](index, index, buffer, buffer, buffer, view<263219200xi8>, buffer, buffer, buffer)
+      }
     }
   }
   command.return

@@ -125,7 +125,7 @@ template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buff
     %no_ks = scalar.ori %no_ks_t, %no_ks_p : i1
     %use_verify = scalar.ori %has_verifies, %no_ks : i1
     %spec_done = scf.if %use_verify -> (i64) {
-      // Overlap Layer-0 verify prefix (dot_packet=3/4/5/6) with PLE read_indirect
+      // Overlap Layer-0 verify prefix (dot_packet=3/4/5/6/7) with PLE read_indirect
       // I/O before joining the PLE fence, eliminating the ~247 us idle stall!
       %sb_off = index.constant 96 : offset
       %sb_orig = index.add %provider_origin, %sb_off : offset
@@ -138,11 +138,18 @@ template.def<@qwen38.epoch.target> @flash_next_ple_dispatch(%control_state: buff
       %vl8_pre = view.load %sb_v[8] : view<12xi32> -> i32
       %vm32_h = view.load %sb_v[9] : view<12xi32> -> i32
       %vm32_pre = view.load %sb_v[10] : view<12xi32> -> i32
+      %m64_off = index.constant 152 : offset
+      %m64_orig = index.add %provider_origin, %m64_off : offset
+      %m64_v = buffer.view %control_state[%m64_orig] : buffer -> view<3xi32>
+      %vm64_h = view.load %m64_v[0] : view<3xi32> -> i32
+      %vm64_pre = view.load %m64_v[1] : view<3xi32> -> i32
       %is_vl4 = scalar.cmpi eq, %verify_stage, %vl4_h : i32
       %is_vl8 = scalar.cmpi eq, %verify_stage, %vl8_h : i32
       %is_vm16 = scalar.cmpi eq, %verify_stage, %vm16_h : i32
       %is_vm32 = scalar.cmpi eq, %verify_stage, %vm32_h : i32
-      %vpre_32 = scf.select %is_vm32, %vm32_pre, %c0_i32 : i32
+      %is_vm64 = scalar.cmpi eq, %verify_stage, %vm64_h : i32
+      %vpre_64 = scf.select %is_vm64, %vm64_pre, %c0_i32 : i32
+      %vpre_32 = scf.select %is_vm32, %vm32_pre, %vpre_64 : i32
       %vpre_16 = scf.select %is_vm16, %vm16_pre, %vpre_32 : i32
       %vpre_8 = scf.select %is_vl8, %vl8_pre, %vpre_16 : i32
       %vpre = scf.select %is_vl4, %vl4_pre, %vpre_8 : i32
