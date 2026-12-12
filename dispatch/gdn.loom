@@ -203,8 +203,10 @@ command.def public @flash_next_gdn_state(%workload_count: index, %span_count: in
             %use_s4g = index.cmp ugt, %span_count, %c1 : index
             %s4_sp = scf.select %use_s4g, %span_count, %c0 : index
             %s1_sp = scf.select %use_s4g, %c0, %span_count : index
-            kernel.launch @gdn_decode_cap[%s1_sp](%tokens, %epoch, %rows, %state_origin, %history_origin, %qkv, %conv_weight, %capture, %q_ori_g, %a_ori_g, %b_ori_g, %a, %bias, %norm_weight, %z, %counters, %arena, %arena, %alpha, %beta, %output) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-            kernel.launch @gdn_decode_s4_cap[%s4_sp](%tokens, %epoch, %rows, %state_origin, %history_origin, %qkv, %conv_weight, %capture, %q_ori_g, %a_ori_g, %b_ori_g, %a, %bias, %norm_weight, %z, %counters, %arena, %arena, %alpha, %beta, %output) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            command.concurrent {
+              kernel.launch @gdn_decode_cap[%s1_sp](%tokens, %epoch, %rows, %state_origin, %history_origin, %qkv, %conv_weight, %capture, %q_ori_g, %a_ori_g, %b_ori_g, %a, %bias, %norm_weight, %z, %counters, %arena, %arena, %alpha, %beta, %output) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+              kernel.launch @gdn_decode_s4_cap[%s4_sp](%tokens, %epoch, %rows, %state_origin, %history_origin, %qkv, %conv_weight, %capture, %q_ori_g, %a_ori_g, %b_ori_g, %a, %bias, %norm_weight, %z, %counters, %arena, %arena, %alpha, %beta, %output) : [index](index, buffer, buffer, offset, offset, buffer, view<8192x4xf32>, buffer, offset, offset, offset, view<32xf32>, view<32xf32>, view<128xf32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            }
           }
         }
       } else {

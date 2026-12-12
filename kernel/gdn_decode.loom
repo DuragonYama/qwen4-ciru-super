@@ -34,6 +34,7 @@ func.decl @flash_next_span_state(%epoch: buffer, %rows: buffer, %span: index, %l
 func.decl @flash_next_gdn_decay(%log_decay: f32) -> (f32)
 
 template.decl @gated_delta.update_128_splitq(%prior: vector<32xf32>, %conv_plane: view<3x4x128xbf16>, %ordinal: index, %key_begin: index, %q_scale: f32, %k_scale: f32, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
+template.decl @gated_delta.update_128_splitq8(%prior: vector<32xf32>, %conv_plane: view<3x8x128xbf16>, %ordinal: index, %key_begin: index, %q_scale: f32, %k_scale: f32, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
 
 // Tokens are processed in chunks of four. Waves 0-2 convolve the query, key,
 // and value channels of this head (gdn_convolve's wave layout: four channels
@@ -1204,6 +1205,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
     %c2 = index.constant 2 : index
     %c3 = index.constant 3 : index
     %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index
     %c16 = index.constant 16 : index
     %c32 = index.constant 32 : index
     %width = index.constant 128 : index
@@ -1230,9 +1232,9 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
     %cap_qkv_view = buffer.view %capture[%q_cap_origin] : buffer -> view<[%cap_slots]x8192xbf16>
     %cap_alpha_view = buffer.view %capture[%a_cap_origin] : buffer -> view<[%cap_slots]x32xf32>
     %cap_beta_view = buffer.view %capture[%b_cap_origin] : buffer -> view<[%cap_slots]x32xf32>
-    %plane_bytes = index.constant 3072 : offset
-    %row_bytes = index.constant 1024 : offset
-    %scalar_bytes = index.constant 64 : offset
+    %plane_bytes = index.constant 6144 : offset
+    %row_bytes = index.constant 2048 : offset
+    %scalar_bytes = index.constant 128 : offset
     %flag_bytes = index.constant 16 : offset
     %window_bytes = index.constant 2304 : offset
     %conv_store = buffer.alloca<workgroup> align(16) %plane_bytes : buffer
@@ -1241,9 +1243,9 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
     %flag_store = buffer.alloca<workgroup> align(16) %flag_bytes : buffer
     %window_store = buffer.alloca<workgroup> align(16) %window_bytes : buffer
     %window_plane = buffer.view %window_store[%origin] : buffer -> view<3x3x128xbf16>
-    %conv_plane = buffer.view %conv_store[%origin] : buffer -> view<3x4x128xbf16>
-    %raw_plane = buffer.view %raw_store[%origin] : buffer -> view<4x128xbf16>
-    %scalars = buffer.view %scalar_store[%origin] : buffer -> view<4x4xf32>
+    %conv_plane = buffer.view %conv_store[%origin] : buffer -> view<3x8x128xbf16>
+    %raw_plane = buffer.view %raw_store[%origin] : buffer -> view<8x128xbf16>
+    %scalars = buffer.view %scalar_store[%origin] : buffer -> view<4x8xf32>
     %flag = buffer.view %flag_store[%origin] : buffer -> view<4xi32>
     %convolves = index.cmp ult, %wave, %c3 : index
     %is_qk = index.cmp ult, %wave, %c2 : index
@@ -1280,10 +1282,11 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
     %has_tokens = index.cmp ult, %begin, %end : index
     scf.if %has_tokens {
       %span_len = index.sub %end, %begin : index
-      %is_single_chunk = index.cmp ule, %span_len, %c4 : index
-      scf.if %is_single_chunk {
-        // Fast path (1..4 tokens = 100% of streams4 speculative verify!):
-        // All 4 waves active in conv+ab -> 4 passes x 32 cols coalesced b4 -> all 4 waves active in gate!
+      %is_fast8 = index.cmp ule, %span_len, %c8 : index
+      scf.if %is_fast8 {
+        // Fast 1-pass path (1..8 tokens = 100% of c=2/4/8/16 speculative verify up to w=8!):
+        // All 4 waves active in conv+ab -> 4 passes x 32 cols coalesced b4 -> 1..2 step LDS RMSNorm (2 barriers, 0 global round-trip, 0-ULP!)
+        %span_len8 = index.assume %span_len [range(%span_len, 1, 8)] : index
         scf.if %convolves {
           %ih0, %ih1, %ih2 = scf.if %retained -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
             %s0 = vector.load %history_view[%c0, %channel] : view<3x8192xbf16> -> vector<4xbf16>
@@ -1302,7 +1305,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
           %w1 = vector.extract %taps[1] : vector<4x4xf32> -> vector<4xf32>
           %w2 = vector.extract %taps[2] : vector<4x4xf32> -> vector<4xf32>
           %w3 = vector.extract %taps[3] : vector<4x4xf32> -> vector<4xf32>
-          %o0, %o1, %o2 = scf.for %ordinal = [%c0 to %span_len step %c1](%h0 = %ih0 : vector<4xf32>, %h1 = %ih1 : vector<4xf32>, %h2 = %ih2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+          %o0, %o1, %o2 = scf.for %ordinal = [%c0 to %span_len8 step %c1](%h0 = %ih0 : vector<4xf32>, %h1 = %ih1 : vector<4xf32>, %h2 = %ih2 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
             %chunk_token = index.add %begin, %ordinal : index
             %token = index.assume %chunk_token [lt(%chunk_token, %end)] : index
             %stored = vector.load %qkv_view[%token, %channel] : view<[%capacity]x8192xbf16> -> vector<4xbf16>
@@ -1318,7 +1321,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
             %sum = vector.fmaf %current, %w3, %sum2 : vector<4xf32>
             %activated = vector.siluf<afn> %sum : vector<4xf32>
             %packed = vector.fptrunc %activated : vector<4xf32> to vector<4xbf16>
-            vector.store %packed, %conv_plane[%bounded_wave, %ordinal, %lane_channel] : vector<4xbf16>, view<3x4x128xbf16>
+            vector.store %packed, %conv_plane[%bounded_wave, %ordinal, %lane_channel] : vector<4xbf16>, view<3x8x128xbf16>
             scf.if %is_qk {
               %published = vector.extf %packed : vector<4xbf16> to vector<4xf32>
               %squares = vector.mulf %published, %published : vector<4xf32>
@@ -1327,7 +1330,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
               scf.if %leader {
                 %biased = scalar.addf %length_squared, %epsilon : f32
                 %inverse = scalar.rsqrtf<afn> %biased : f32
-                view.store %inverse, %scalars[%bounded_wave, %ordinal] : f32, view<4x4xf32>
+                view.store %inverse, %scalars[%bounded_wave, %ordinal] : f32, view<4x8xf32>
               }
             }
             scf.yield %h1, %h2, %current : vector<4xf32>, vector<4xf32>, vector<4xf32>
@@ -1340,9 +1343,9 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
           vector.store %win2, %window_plane[%bounded_wave, %c2, %lane_channel] : vector<4xbf16>, view<3x3x128xbf16>
         }
         scf.if %loads_ab {
-          %ord_ok = index.cmp ult, %lane, %span_len : index
+          %ord_ok = index.cmp ult, %lane, %span_len8 : index
           scf.if %ord_ok {
-            %ord = index.assume %lane [range(%lane, 0, 3)] : index
+            %ord = index.assume %lane [range(%lane, 0, 7)] : index
             %tok_raw = index.add %begin, %ord : index
             %tok = index.assume %tok_raw [lt(%tok_raw, %end)] : index
             %stored_a = view.load %a_view[%head] : view<32xf32> -> f32
@@ -1363,8 +1366,8 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
             %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
             %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
             %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
-            view.store %decay_ab, %scalars[%c2, %ord] : f32, view<4x4xf32>
-            view.store %bgate_ab, %scalars[%c3, %ord] : f32, view<4x4xf32>
+            view.store %decay_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
+            view.store %bgate_ab, %scalars[%c3, %ord] : f32, view<4x8xf32>
           }
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
@@ -1376,18 +1379,18 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
           } else {
             scf.yield %c0v32 : vector<32xf32>
           }
-          %fin_st = scf.for %ordinal = [%c0 to %span_len step %c1](%old = %init_st : vector<32xf32>) -> (vector<32xf32>) {
-            %qi = view.load %scalars[%c0, %ordinal] : view<4x4xf32> -> f32
-            %ki = view.load %scalars[%c1, %ordinal] : view<4x4xf32> -> f32
+          %fin_st = scf.for %ordinal = [%c0 to %span_len8 step %c1](%old = %init_st : vector<32xf32>) -> (vector<32xf32>) {
+            %qi = view.load %scalars[%c0, %ordinal] : view<4x8xf32> -> f32
+            %ki = view.load %scalars[%c1, %ordinal] : view<4x8xf32> -> f32
             %qs = scalar.mulf %qi, %query_factor : f32
-            %dc = view.load %scalars[%c2, %ordinal] : view<4x4xf32> -> f32
-            %bg = view.load %scalars[%c3, %ordinal] : view<4x4xf32> -> f32
-            %pv = view.load %conv_plane[%c2, %ordinal, %col] : view<3x4x128xbf16> -> bf16
+            %dc = view.load %scalars[%c2, %ordinal] : view<4x8xf32> -> f32
+            %bg = view.load %scalars[%c3, %ordinal] : view<4x8xf32> -> f32
+            %pv = view.load %conv_plane[%c2, %ordinal, %col] : view<3x8x128xbf16> -> bf16
             %val = scalar.extf %pv : bf16 to f32
-            %nx, %ov = template.apply<@gated_delta.update_128_splitq>(%old, %conv_plane, %ordinal, %key_begin, %qs, %ki, %val, %dc, %bg) : (vector<32xf32>, view<3x4x128xbf16>, index, index, f32, f32, f32, f32, f32) -> (vector<32xf32>, f32)
+            %nx, %ov = template.apply<@gated_delta.update_128_splitq8>(%old, %conv_plane, %ordinal, %key_begin, %qs, %ki, %val, %dc, %bg) : (vector<32xf32>, view<3x8x128xbf16>, index, index, f32, f32, f32, f32, f32) -> (vector<32xf32>, f32)
             scf.if %quad_leader {
               %po = scalar.fptrunc %ov : f32 to bf16
-              view.store %po, %raw_plane[%ordinal, %col] : bf16, view<4x128xbf16>
+              view.store %po, %raw_plane[%ordinal, %col] : bf16, view<8x128xbf16>
             }
             scf.yield %nx : vector<32xf32>
           }
@@ -1396,14 +1399,44 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
           }
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        %gates = index.cmp ult, %wave, %span_len : index
-        scf.if %gates {
+        %gates0 = index.cmp ult, %wave, %span_len8 : index
+        scf.if %gates0 {
           %ordinal = index.assume %wave [range(%wave, 0, 3)] : index
           %chunk_token = index.add %begin, %ordinal : index
           %token = index.assume %chunk_token [lt(%chunk_token, %end)] : index
           %component = index.mul %lane, %c4 : index
           %gate_channel = index.madd %head, %width, %component : index
-          %packed_raw = vector.load %raw_plane[%ordinal, %component] : view<4x128xbf16> -> vector<4xbf16>
+          %packed_raw = vector.load %raw_plane[%ordinal, %component] : view<8x128xbf16> -> vector<4xbf16>
+          %packed_z = vector.load %z_view[%token, %gate_channel] : view<[%tokens]x4096xbf16> -> vector<4xbf16>
+          %values = vector.extf %packed_raw : vector<4xbf16> to vector<4xf32>
+          %z_values = vector.extf %packed_z : vector<4xbf16> to vector<4xf32>
+          %weights = vector.load %norm_weight_view[%component] : view<128xf32> -> vector<4xf32>
+          %squares = vector.mulf %values, %values : vector<4xf32>
+          %partial = vector.reduce<addf> %squares, %c0_f : vector<4xf32>, f32
+          %sum = kernel.subgroup.reduce<addf> %partial : f32
+          %mean = scalar.mulf %sum, %one_over_width : f32
+          %biased = scalar.addf %mean, %epsilon : f32
+          %inverse = scalar.rsqrtf<afn> %biased : f32
+          %inverses = vector.splat %inverse : vector<4xf32>
+          %unit = vector.mulf %values, %inverses : vector<4xf32>
+          %scaled = vector.mulf %unit, %weights : vector<4xf32>
+          %negative = vector.negf %z_values : vector<4xf32>
+          %exponential = vector.expf<afn> %negative : vector<4xf32>
+          %c1v = vector.splatf 1.0 : vector<4xf32>
+          %denominator = vector.addf %c1v, %exponential : vector<4xf32>
+          %gated = vector.divf %scaled, %denominator : vector<4xf32>
+          %packed = vector.fptrunc %gated : vector<4xf32> to vector<4xbf16>
+          vector.store %packed, %output_view[%token, %gate_channel] : vector<4xbf16>, view<[%tokens]x4096xbf16>
+        }
+        %wave4 = index.add %wave, %c4 : index
+        %gates1 = index.cmp ult, %wave4, %span_len8 : index
+        scf.if %gates1 {
+          %ordinal = index.assume %wave4 [range(%wave4, 4, 7)] : index
+          %chunk_token = index.add %begin, %ordinal : index
+          %token = index.assume %chunk_token [lt(%chunk_token, %end)] : index
+          %component = index.mul %lane, %c4 : index
+          %gate_channel = index.madd %head, %width, %component : index
+          %packed_raw = vector.load %raw_plane[%ordinal, %component] : view<8x128xbf16> -> vector<4xbf16>
           %packed_z = vector.load %z_view[%token, %gate_channel] : view<[%tokens]x4096xbf16> -> vector<4xbf16>
           %values = vector.extf %packed_raw : vector<4xbf16> to vector<4xf32>
           %z_values = vector.extf %packed_z : vector<4xbf16> to vector<4xf32>
@@ -1426,7 +1459,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
           vector.store %packed, %output_view[%token, %gate_channel] : vector<4xbf16>, view<[%tokens]x4096xbf16>
         }
       } else {
-        // Rare multi-chunk path (span_len > 4 inside multi-span packet):
+        // Rare multi-chunk path (span_len > 8 inside multi-span packet):
         // Keep state in registers per column pass across chunks (zero scratch, 0-ULP exact!).
         scf.for %pass = [%c0 to %c4 step %c1] {
           %col = index.madd %pass, %c32, %col0 : index
@@ -1442,7 +1475,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
             %first_chunk = index.cmp eq, %chunk, %begin : index
             %from_history = scalar.andi %first_chunk, %retained : i1
             scf.if %convolves {
-              // Rare multi-chunk (>4 tok) path: process 1 channel at a time (4 iters) so %old_st + conv fit in <=96 VGPRs (100% occ)!
+              // Rare multi-chunk (>8 tok) path: process 1 channel at a time (4 iters) so %old_st + conv fit in <=96 VGPRs (100% occ)!
               %c0bf = scalar.constant 0.0 : bf16
               %c1bf_unused = index.constant 1 : index
               scf.for %ci = [%c0 to %c4 step %c1] {
@@ -1491,7 +1524,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
                   %sm = scalar.fmaf %fh3, %tw3, %p2 : f32
                   %ac = scalar.siluf<afn> %sm : f32
                   %pk = scalar.fptrunc %ac : f32 to bf16
-                  view.store %pk, %conv_plane[%bounded_wave, %ordinal, %lch_i] : bf16, view<3x4x128xbf16>
+                  view.store %pk, %conv_plane[%bounded_wave, %ordinal, %lch_i] : bf16, view<3x8x128xbf16>
                   scf.yield %h1, %h2, %cur_bf : bf16, bf16, bf16
                 }
                 view.store %o0, %window_plane[%bounded_wave, %c0, %lch_i] : bf16, view<3x3x128xbf16>
@@ -1500,7 +1533,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
               }
               scf.if %is_qk {
                 scf.for %ordinal = [%c0 to %count step %c1] {
-                  %pk4 = vector.load %conv_plane[%bounded_wave, %ordinal, %lane_channel] : view<3x4x128xbf16> -> vector<4xbf16>
+                  %pk4 = vector.load %conv_plane[%bounded_wave, %ordinal, %lane_channel] : view<3x8x128xbf16> -> vector<4xbf16>
                   %pub = vector.extf %pk4 : vector<4xbf16> to vector<4xf32>
                   %sq = vector.mulf %pub, %pub : vector<4xf32>
                   %pa = vector.reduce<addf> %sq, %c0_f : vector<4xf32>, f32
@@ -1508,7 +1541,7 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
                   scf.if %leader {
                     %bi = scalar.addf %ls, %epsilon : f32
                     %iv = scalar.rsqrtf<afn> %bi : f32
-                    view.store %iv, %scalars[%bounded_wave, %ordinal] : f32, view<4x4xf32>
+                    view.store %iv, %scalars[%bounded_wave, %ordinal] : f32, view<4x8xf32>
                   }
                 }
               }
@@ -1540,20 +1573,20 @@ kernel.def target(@flash_next_gdn_decode_wave32) @gdn_decode_s4_cap(%active_span
                 %exp_b_ab = scalar.expf<afn> %neg_b_ab : f32
                 %den_b_ab = scalar.addf %c1_f, %exp_b_ab : f32
                 %bgate_ab = scalar.divf %c1_f, %den_b_ab : f32
-                view.store %decay_ab, %scalars[%c2, %ord] : f32, view<4x4xf32>
-                view.store %bgate_ab, %scalars[%c3, %ord] : f32, view<4x4xf32>
+                view.store %decay_ab, %scalars[%c2, %ord] : f32, view<4x8xf32>
+                view.store %bgate_ab, %scalars[%c3, %ord] : f32, view<4x8xf32>
               }
             }
             kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
             %nx_st = scf.for %ordinal = [%c0 to %count step %c1](%old = %old_st : vector<32xf32>) -> (vector<32xf32>) {
-              %qi = view.load %scalars[%c0, %ordinal] : view<4x4xf32> -> f32
-              %ki = view.load %scalars[%c1, %ordinal] : view<4x4xf32> -> f32
+              %qi = view.load %scalars[%c0, %ordinal] : view<4x8xf32> -> f32
+              %ki = view.load %scalars[%c1, %ordinal] : view<4x8xf32> -> f32
               %qs = scalar.mulf %qi, %query_factor : f32
-              %dc = view.load %scalars[%c2, %ordinal] : view<4x4xf32> -> f32
-              %bg = view.load %scalars[%c3, %ordinal] : view<4x4xf32> -> f32
-              %pv = view.load %conv_plane[%c2, %ordinal, %col] : view<3x4x128xbf16> -> bf16
+              %dc = view.load %scalars[%c2, %ordinal] : view<4x8xf32> -> f32
+              %bg = view.load %scalars[%c3, %ordinal] : view<4x8xf32> -> f32
+              %pv = view.load %conv_plane[%c2, %ordinal, %col] : view<3x8x128xbf16> -> bf16
               %val = scalar.extf %pv : bf16 to f32
-              %nx, %ov = template.apply<@gated_delta.update_128_splitq>(%old, %conv_plane, %ordinal, %key_begin, %qs, %ki, %val, %dc, %bg) : (vector<32xf32>, view<3x4x128xbf16>, index, index, f32, f32, f32, f32, f32) -> (vector<32xf32>, f32)
+              %nx, %ov = template.apply<@gated_delta.update_128_splitq8>(%old, %conv_plane, %ordinal, %key_begin, %qs, %ki, %val, %dc, %bg) : (vector<32xf32>, view<3x8x128xbf16>, index, index, f32, f32, f32, f32, f32) -> (vector<32xf32>, f32)
               scf.if %quad_leader {
                 %po = scalar.fptrunc %ov : f32 to bf16
                 %tok_out_r = index.add %chunk, %ordinal : index
