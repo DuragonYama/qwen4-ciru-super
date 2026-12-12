@@ -2,7 +2,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 
 kernel.decl @q4_route_c8_le4(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
 

@@ -8,7 +8,7 @@
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 config.decl @flash_next.ffn_shared_overlap : %value: index where [range(%value, 0, 1)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 
 template.decl @flash_next.project_dense_q8(%split_scales: i1, %workload_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
 
@@ -25,6 +25,7 @@ kernel.decl @q4_shared_bf16_g2_le4_2w(%active_rows: index) launch(%span_arg: buf
 kernel.decl @q4_shared_bf16_g2_le8_2w(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 kernel.decl @q4_shared_bf16_le15(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 kernel.decl @q4_shared_bf16_m9_16(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
+kernel.decl @q4_shared_bf16_m17_32(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 kernel.decl @q4_shared_bf16_64x128(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 
 func.decl pure @q4_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
@@ -58,6 +59,7 @@ kernel.decl @q4_down_0ulp_le15_q5k(%active_rows: index) launch(%span_arg: buffer
 kernel.decl @q4_down_0ulp_le15_q6k(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
 kernel.decl @q4_fast_routes_le16(%active_rows: index) launch(%span_arg: buffer, %ids_arg: buffer, %tasks_arg: buffer)
+kernel.decl @q4_fast_routes_le32(%active_rows: index) launch(%span_arg: buffer, %ids_arg: buffer, %tasks_arg: buffer)
 kernel.decl @q4_s4_gate_0ulp_q4k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 kernel.decl @q4_s4_gate_0ulp_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 kernel.decl @q4_s4_down_0ulp_q5k(%active_rows: index) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
@@ -132,14 +134,21 @@ command.def public @flash_next_shared_expert_gate_up(%workload_count: index, %la
       }
     } else {
       %c5_sh = index.constant 5 : index
+      %c6_sh = index.constant 6 : index
       %dp_is5_sh = index.cmp eq, %dp_sh, %c5_sh : index
-      scf.if %dp_is5_sh {
-        // dot_packet == 5 (verify_le8, M=5..8): 120-VGPR @q4_shared_bf16_g2_le8_2w (1 launch, 0 dead launches!)
-        kernel.launch @q4_shared_bf16_g2_le8_2w[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+      %dp_is6_sh = index.cmp eq, %dp_sh, %c6_sh : index
+      scf.if %dp_is6_sh {
+        // dot_packet == 6 (verify_m32, M=17..32): 1-pass 4x tile8 @q4_shared_bf16_m17_32 (1 launch, 0 dead launches!)
+        kernel.launch @q4_shared_bf16_m17_32[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
       } else {
-        // dot_packet == 4 (verify_m16, M=16 streams4; @q4_shared_bf16_m9_16 is 0-ULP for all M=0..16):
-        // compile-time erase 40 dead @q4_shared_bf16_g2_le8_2w launches/pass!
-        kernel.launch @q4_shared_bf16_m9_16[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+        scf.if %dp_is5_sh {
+          // dot_packet == 5 (verify_le8, M=5..8): 120-VGPR @q4_shared_bf16_g2_le8_2w (1 launch, 0 dead launches!)
+          kernel.launch @q4_shared_bf16_g2_le8_2w[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+        } else {
+          // dot_packet == 4 (verify_m16, M=16 streams4; @q4_shared_bf16_m9_16 is 0-ULP for all M=0..16):
+          // compile-time erase 40 dead @q4_shared_bf16_g2_le8_2w launches/pass!
+          kernel.launch @q4_shared_bf16_m9_16[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+        }
       }
     }
   } else {
@@ -196,11 +205,13 @@ command.def public @flash_next_experts(%workload_count: index, %layer: index) la
   %c17 = index.constant 17 : index
   %c128 = index.constant 128 : index
   %c5_dp = index.constant 5 : index
+  %c6_dp = index.constant 6 : index
   %dp_exp = config.get @flash_next.dot_packet : index
   %dp_is_m1 = index.cmp eq, %dp_exp, %c2_dp : index
   %dp_is_le4 = index.cmp eq, %dp_exp, %c3_dp : index
   %dp_is_4 = index.cmp eq, %dp_exp, %c4_dp : index
   %dp_is_5 = index.cmp eq, %dp_exp, %c5_dp : index
+  %dp_is_m32 = index.cmp eq, %dp_exp, %c6_dp : index
   %dp_is_m16 = scalar.ori %dp_is_4, %dp_is_5 : i1
   %dp_is_narrow = index.cmp ne, %dp_exp, %c0 : index
   %overlap = func.call pure @flash_next_shared_overlap() : () -> (i1)
@@ -245,10 +256,15 @@ command.def public @flash_next_experts(%workload_count: index, %layer: index) la
           %rec_tot_m = index.scale %rcap_m, %rbytes_m : index, offset -> offset
           %tasks_b_m = index.add %hdr_b_m, %rec_tot_m : offset
           %tasks_m = buffer.alloca<global> align(256) %tasks_b_m : buffer
-          %is_s4_m = scalar.ori %dp_is_le4, %dp_is_m16 : i1
+          %is_s4_m0 = scalar.ori %dp_is_le4, %dp_is_m16 : i1
+          %is_s4_m = scalar.ori %is_s4_m0, %dp_is_m32 : i1
           scf.if %is_s4_m {
             command.concurrent {
-              kernel.launch @q4_fast_routes_le16[%workload_count](%span, %ids, %tasks_m) : [index](buffer, buffer, buffer)
+              scf.if %dp_is_m32 {
+                kernel.launch @q4_fast_routes_le32[%workload_count](%span, %ids, %tasks_m) : [index](buffer, buffer, buffer)
+              } else {
+                kernel.launch @q4_fast_routes_le16[%workload_count](%span, %ids, %tasks_m) : [index](buffer, buffer, buffer)
+              }
               kernel.launch @g4_h256_q8_pack[%workload_count, %c2048_m](%c2048_m, %span, %input, %xq_m, %xsc_m) : [index, index](index, buffer, buffer, buffer, buffer)
             }
             kernel.launch @g4_moe_gate_up_s4[%workload_count](%xq_m, %xsc_m, %tasks_m, %gate_w_m, %up_w_m, %routed_hidden) : [index](buffer, buffer, buffer, view<138936320xi8>, view<138936320xi8>, buffer)
@@ -318,10 +334,15 @@ command.def public @flash_next_experts(%workload_count: index, %layer: index) la
           %rec_total = index.scale %rcap, %rbytes : index, offset -> offset
           %tasks_bytes = index.add %hdr_b, %rec_total : offset
           %tasks = buffer.alloca<global> align(256) %tasks_bytes : buffer
-          %is_s4_dp = scalar.ori %dp_is_le4, %dp_is_m16 : i1
+          %is_s4_dp0 = scalar.ori %dp_is_le4, %dp_is_m16 : i1
+          %is_s4_dp = scalar.ori %is_s4_dp0, %dp_is_m32 : i1
           scf.if %is_s4_dp {
             command.concurrent {
-              kernel.launch @q4_fast_routes_le16[%workload_count](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+              scf.if %dp_is_m32 {
+                kernel.launch @q4_fast_routes_le32[%workload_count](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+              } else {
+                kernel.launch @q4_fast_routes_le16[%workload_count](%span, %ids, %tasks) : [index](buffer, buffer, buffer)
+              }
               kernel.launch @g4_h256_q8_pack[%workload_count, %c2048_g](%c2048_g, %span, %input, %xq, %xsc) : [index, index](index, buffer, buffer, buffer, buffer)
             }
             kernel.launch @g4_moe_gate_up_s4[%workload_count](%xq, %xsc, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<138936320xi8>, view<138936320xi8>, buffer)

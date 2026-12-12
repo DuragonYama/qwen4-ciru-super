@@ -821,9 +821,13 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
   %groups_per_unit = index.constant 8 : index
   %budget = index.mul %units, %groups_per_unit : index
   %has_rows = index.cmp ugt, %tile_rows, %c0 : index
+  %c16_sp = index.constant 16 : index
   %multi_span = index.cmp ugt, %tile_rows, %c8 : index
+  %wide_span = index.cmp ugt, %tile_rows, %c16_sp : index
   %c4_spans = index.min %spans, %c4 : index
-  %active_spans = scf.select %multi_span, %c4_spans, %c1 : index
+  %c8_spans = index.min %spans, %c8 : index
+  %hi_spans = scf.select %wide_span, %c8_spans, %c4_spans : index
+  %active_spans = scf.select %multi_span, %hi_spans, %c1 : index
   %span_workers = scf.select %has_rows, %active_spans, %c0 : index
   %span_divisor = index.max %span_workers, %c1 : index
   %key_budget = index.div %budget, %span_divisor : index

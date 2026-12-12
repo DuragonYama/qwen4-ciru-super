@@ -5,15 +5,16 @@ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 21
 config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
 config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
-config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 31)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 64)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 
 func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
 func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
 
 kernel.decl @g4_dense_dec(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_m32(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_prefill_f16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xf_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_zero_i32(%active_rows: index) launch(%words: index, %buf_arg: buffer)
 
@@ -122,12 +123,17 @@ command.def public @flash_next_gdn_state(%workload_count: index, %span_count: in
   %counters = buffer.alloca<global> align(256) %counter_bytes : buffer
 
   %c4_d = index.constant 4 : index
+  %c32_d = index.constant 32 : index
   %is_le4 = index.cmp ule, %workload_count, %c4_d : index
-  %is_dec = index.cmp ule, %workload_count, %c16 : index
+  %is_le16 = index.cmp ule, %workload_count, %c16 : index
+  %is_dec = index.cmp ule, %workload_count, %c32_d : index
   %gt4_d = index.cmp ugt, %workload_count, %c4_d : index
-  %is_m16 = scalar.andi %gt4_d, %is_dec : i1
+  %gt16_d = index.cmp ugt, %workload_count, %c16 : index
+  %is_m16 = scalar.andi %gt4_d, %is_le16 : i1
+  %is_m32 = scalar.andi %gt16_d, %is_dec : i1
   %r_dec = scf.select %is_le4, %workload_count, %c0 : index
   %r_m16 = scf.select %is_m16, %workload_count, %c0 : index
+  %r_m32 = scf.select %is_m32, %workload_count, %c0 : index
   %r_mat = scf.select %is_dec, %c0, %workload_count : index
 
   %wide_mode_s = config.get @flash_next.wide_stage : index
@@ -151,12 +157,16 @@ command.def public @flash_next_gdn_state(%workload_count: index, %span_count: in
       %norm_weight = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<128xf32>
       %dp_g = config.get @flash_next.dot_packet : index
       %dp_is_narrow = index.cmp ne, %dp_g, %c0 : index
-      %dec_covers_16 = index.cmp uge, %decode_rows, %c16 : index
-      %strict_decode_only = scalar.andi %dp_is_narrow, %dec_covers_16 : i1
+      %c6_g = index.constant 6 : index
+      %is_dp6_g = index.cmp eq, %dp_g, %c6_g : index
+      %need_dec_rows = scf.select %is_dp6_g, %c32_d, %c16 : index
+      %dec_covers = index.cmp uge, %decode_rows, %need_dec_rows : index
+      %strict_decode_only = scalar.andi %dp_is_narrow, %dec_covers : i1
       command.concurrent {
         kernel.launch @g4_zero_i32[%workload_count](%counter_words, %counters) : [index](index, buffer)
         kernel.launch @g4_dense_dec[%r_dec, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
         kernel.launch @g4_dense_m16[%r_m16, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
+        kernel.launch @g4_dense_m32[%r_m32, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
         kernel.launch @g4_dense_prefill_f16[%r_mat, %width](%tokens, %width, %k_dim, %epoch, %xf, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, view<256x265x32xi32>, buffer)
       }
       scf.if %strict_decode_only {
@@ -215,6 +225,7 @@ command.def public @flash_next_gdn_state(%workload_count: index, %span_count: in
         command.launch @flash_next_capture_gdn_ab_inputs[%neural_enabled, %alpha_prefix, %beta_prefix](%epoch, %alpha, %beta, %capture) : [i1, offset, offset](buffer, buffer, buffer, buffer)
         kernel.launch @g4_dense_dec[%r_dec, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
         kernel.launch @g4_dense_m16[%r_m16, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
+        kernel.launch @g4_dense_m32[%r_m32, %width](%tokens, %width, %k_dim, %epoch, %xq, %xsc, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, buffer)
         kernel.launch @g4_dense_prefill_f16[%r_mat, %width](%tokens, %width, %k_dim, %epoch, %xf, %weight, %qkv) : [index, index](index, index, index, buffer, buffer, view<256x265x32xi32>, buffer)
       }
       command.concurrent {

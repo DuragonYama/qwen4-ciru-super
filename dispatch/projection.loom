@@ -10,8 +10,8 @@ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 21
 config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
 config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
-config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 31)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 64)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
 func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
@@ -20,8 +20,10 @@ kernel.decl @g4_h256_q8_pack(%active_rows: index, %cols: index) launch(%cols_arg
 kernel.decl @g4_h256_f16_pack(%active_rows: index, %cols: index) launch(%cols_arg: index, %span_arg: buffer, %in_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_dec(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_m32(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dec_qkvz(%active_rows: index, %qkv_width: index, %z_width: index) launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer)
 kernel.decl @g4_dec_qkvz_m16(%active_rows: index, %qkv_width: index, %z_width: index) launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer)
+kernel.decl @g4_dec_qkvz_m32(%active_rows: index, %qkv_width: index, %z_width: index) launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer)
 kernel.decl @g4_dense_prefill_f16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xf_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 
 kernel.decl @gdn_decode_cap(%active_spans: index) launch(%row_capacity: index, %span_arg: buffer, %origins_arg: buffer, %state_origin: offset, %history_origin: offset, %qkv_arg: buffer, %conv_weight_arg: buffer, %capture_arg: buffer, %q_cap_origin: offset, %a_cap_origin: offset, %b_cap_origin: offset, %a_arg: buffer, %bias_arg: buffer, %norm_weight_arg: buffer, %z_arg: buffer, %counter_arg: buffer, %state: buffer, %history: buffer, %alpha_arg: buffer, %beta_arg: buffer, %output_arg: buffer)
@@ -108,20 +110,27 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
     %c3_p = index.constant 3 : index
     %c4_p = index.constant 4 : index
     %c5_p = index.constant 5 : index
+    %c6_p = index.constant 6 : index
     %c8_p = index.constant 8 : index
     %c16_p = index.constant 16 : index
+    %c32_p = index.constant 32 : index
     %is_dp2_p = index.cmp eq, %dp_p, %c2_p : index
     %is_dp3_p = index.cmp eq, %dp_p, %c3_p : index
     %is_dp4_p = index.cmp eq, %dp_p, %c4_p : index
     %is_dp5_p = index.cmp eq, %dp_p, %c5_p : index
+    %is_dp6_p = index.cmp eq, %dp_p, %c6_p : index
     %is_dp_le4_p = scalar.ori %is_dp2_p, %is_dp3_p : i1
     %is_dp_le4_5_p = scalar.ori %is_dp_le4_p, %is_dp5_p : i1
     %is_dp_m16_p = scalar.ori %is_dp4_p, %is_dp5_p : i1
+    %is_dp4_or6_p = scalar.ori %is_dp4_p, %is_dp6_p : i1
     %dec_ok8_p = index.cmp uge, %dec_rows_p, %c8_p : index
     %dec_ok16_p = index.cmp uge, %dec_rows_p, %c16_p : index
+    %dec_ok32_p = index.cmp uge, %dec_rows_p, %c32_p : index
     %fused_le4_5_p = scalar.andi %is_dp_le4_5_p, %dec_ok8_p : i1
     %fused_dp4_p = scalar.andi %is_dp4_p, %dec_ok16_p : i1
-    %fused_qkvz_p = scalar.ori %fused_le4_5_p, %fused_dp4_p : i1
+    %fused_dp6_p = scalar.andi %is_dp6_p, %dec_ok32_p : i1
+    %fused_qkvz_0 = scalar.ori %fused_le4_5_p, %fused_dp4_p : i1
+    %fused_qkvz_p = scalar.ori %fused_qkvz_0, %fused_dp6_p : i1
     scf.if %fused_qkvz_p {
       %qkv_row_bytes_f = index.constant 16384 : offset
       %qkv_bytes_f = index.scale %tokens, %qkv_row_bytes_f : index, offset -> offset
@@ -135,10 +144,14 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
         kernel.launch @g4_h256_q8_pack[%workload_count, %hidden](%hidden, %span, %input, %xq, %xsc) : [index, index](index, buffer, buffer, buffer, buffer)
         kernel.launch @gdn_beta_alpha_q8[%workload_count, %v_heads_ba_f](%ba_split_f, %hidden, %v_heads_ba_f, %span, %input, %ba_weight, %beta, %alpha) : [index, index](i1, index, index, buffer, buffer, view<64x64x34xi8>, buffer, buffer)
       }
-      scf.if %is_dp_m16_p {
-        kernel.launch @g4_dec_qkvz_m16[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+      scf.if %is_dp6_p {
+        kernel.launch @g4_dec_qkvz_m32[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
       } else {
-        kernel.launch @g4_dec_qkvz[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+        scf.if %is_dp_m16_p {
+          kernel.launch @g4_dec_qkvz_m16[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+        } else {
+          kernel.launch @g4_dec_qkvz[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+        }
       }
       %spans_f = config.get @flash_next.span_capacity : index
       %vw_f = config.get @flash_next.verification_width : index
@@ -174,7 +187,7 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
       %a_f = command.parameter %parameters, "blk.{}.ssm_a"[%layer] : view<32xf32>
       %bias_f = command.parameter %parameters, "blk.{}.ssm_dt.bias"[%layer] : view<32xf32>
       %norm_w_f = command.parameter %parameters, "blk.{}.ssm_norm.weight"[%layer] : view<128xf32>
-      scf.if %is_dp4_p {
+      scf.if %is_dp4_or6_p {
         %use_s4f = index.cmp ugt, %span_count, %c1_p : index
         %s4_spf = scf.select %use_s4f, %span_count, %c0 : index
         %s1_spf = scf.select %use_s4f, %c0, %span_count : index
@@ -193,14 +206,19 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
       %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
       %z_c4 = index.constant 4 : index
       %z_c16 = index.constant 16 : index
+      %z_c32 = index.constant 32 : index
       %z_is_le4 = index.cmp ule, %workload_count, %z_c4 : index
       %z_is_le16 = index.cmp ule, %workload_count, %z_c16 : index
+      %z_is_le32 = index.cmp ule, %workload_count, %z_c32 : index
       %z_gt4 = index.cmp ugt, %workload_count, %z_c4 : index
+      %z_gt16 = index.cmp ugt, %workload_count, %z_c16 : index
       %z_is_m16 = scalar.andi %z_gt4, %z_is_le16 : i1
+      %z_is_m32 = scalar.andi %z_gt16, %z_is_le32 : i1
       %z_rd = scf.select %z_is_le4, %workload_count, %c0 : index
       %z_r16 = scf.select %z_is_m16, %workload_count, %c0 : index
-      %z_rm = scf.select %z_is_le16, %c0, %workload_count : index
-      %z_q8 = scf.select %z_is_le16, %workload_count, %c0 : index
+      %z_r32 = scf.select %z_is_m32, %workload_count, %c0 : index
+      %z_rm = scf.select %z_is_le32, %c0, %workload_count : index
+      %z_q8 = scf.select %z_is_le32, %workload_count, %c0 : index
       command.concurrent {
         kernel.launch @g4_h256_q8_pack[%z_q8, %hidden](%hidden, %span, %input, %xq, %xsc) : [index, index](index, buffer, buffer, buffer, buffer)
         kernel.launch @g4_h256_f16_pack[%z_rm, %hidden](%hidden, %span, %input, %xf) : [index, index](index, buffer, buffer, buffer)
@@ -212,6 +230,7 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
       command.concurrent {
         kernel.launch @g4_dense_dec[%z_rd, %value_width](%tokens, %value_width, %hidden, %span, %xq, %xsc, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, buffer, view<128x265x32xi32>, buffer)
         kernel.launch @g4_dense_m16[%z_r16, %value_width](%tokens, %value_width, %hidden, %span, %xq, %xsc, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, buffer, view<128x265x32xi32>, buffer)
+        kernel.launch @g4_dense_m32[%z_r32, %value_width](%tokens, %value_width, %hidden, %span, %xq, %xsc, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, buffer, view<128x265x32xi32>, buffer)
         kernel.launch @g4_dense_prefill_f16[%z_rm, %value_width](%tokens, %value_width, %hidden, %span, %xf, %z_weight, %z) : [index, index](index, index, index, buffer, buffer, view<128x265x32xi32>, buffer)
       }
       command.launch @flash_next_gdn_state[%workload_count, %span_count, %layer, %state_origin](%parameters, %span, %rows, %input, %z, %alpha, %beta, %arena, %gated, %capture, %xq, %xsc, %xf) : [index, index, index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
@@ -229,14 +248,19 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
   %of = buffer.alloca<global> align(256) %of_bytes : buffer
   %o_c4 = index.constant 4 : index
   %o_c16 = index.constant 16 : index
+  %o_c32 = index.constant 32 : index
   %o_is_le4 = index.cmp ule, %workload_count, %o_c4 : index
   %o_is_le16 = index.cmp ule, %workload_count, %o_c16 : index
+  %o_is_le32 = index.cmp ule, %workload_count, %o_c32 : index
   %o_gt4 = index.cmp ugt, %workload_count, %o_c4 : index
+  %o_gt16 = index.cmp ugt, %workload_count, %o_c16 : index
   %o_is_m16 = scalar.andi %o_gt4, %o_is_le16 : i1
+  %o_is_m32 = scalar.andi %o_gt16, %o_is_le32 : i1
   %o_rd = scf.select %o_is_le4, %workload_count, %c0 : index
   %o_r16 = scf.select %o_is_m16, %workload_count, %c0 : index
-  %o_rm = scf.select %o_is_le16, %c0, %workload_count : index
-  %o_q8 = scf.select %o_is_le16, %workload_count, %c0 : index
+  %o_r32 = scf.select %o_is_m32, %workload_count, %c0 : index
+  %o_rm = scf.select %o_is_le32, %c0, %workload_count : index
+  %o_q8 = scf.select %o_is_le32, %workload_count, %c0 : index
   command.concurrent {
     kernel.launch @g4_h256_q8_pack[%o_q8, %value_width](%value_width, %span, %gated, %oq, %osc) : [index, index](index, buffer, buffer, buffer, buffer)
     kernel.launch @g4_h256_f16_pack[%o_rm, %value_width](%value_width, %span, %gated, %of) : [index, index](index, buffer, buffer, buffer)
@@ -244,6 +268,7 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
   command.concurrent {
     kernel.launch @g4_dense_dec[%o_rd, %hidden](%tokens, %hidden, %value_width, %span, %oq, %osc, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
     kernel.launch @g4_dense_m16[%o_r16, %hidden](%tokens, %hidden, %value_width, %span, %oq, %osc, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+    kernel.launch @g4_dense_m32[%o_r32, %hidden](%tokens, %hidden, %value_width, %span, %oq, %osc, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
     kernel.launch @g4_dense_prefill_f16[%o_rm, %hidden](%tokens, %hidden, %value_width, %span, %of, %output_weight, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
   }
   command.return

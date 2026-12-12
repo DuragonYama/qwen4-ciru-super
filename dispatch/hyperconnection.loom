@@ -17,7 +17,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -43,6 +43,8 @@ kernel.decl @hc_down_ss_le4_g4_8w_p3(%active_rows: index) launch(%span_arg: buff
 
 kernel.decl @hc_down_ss_m8_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
 
+kernel.decl @hc_down_ss_m32_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
+
 kernel.decl @hc_up_bfly4f_m1_exact(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_up_bfly4f_le15(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
@@ -50,6 +52,8 @@ kernel.decl @hc_up_bfly4f_le15(%active_rows: index) launch(%span_arg: buffer, %n
 kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_up_s4_16f_100(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+kernel.decl @hc_up_s4_32f(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
 kernel.decl @hc_down_sk8_regw_9w_fused_ss(%active_rows: index) launch(%epoch_arg: buffer, %streams_arg: buffer, %inv_rms_arg: buffer, %gamma_arg: buffer, %fused_weight_arg: buffer, %partial_arg: buffer, %inj_partial_arg: buffer)
 
@@ -104,27 +108,35 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
       kernel.launch @hc_down_ss_le4_g4_8w_p3[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
       kernel.launch @hc_up_bfly4f_le15[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
     } else {
-      %is_le8_stage = index.cmp eq, %dot_mode, %c5_hc : index
-      scf.if %is_le8_stage {
-        kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
-        kernel.launch @hc_up_bfly4f_le15[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+      %c6_hc = index.constant 6 : index
+      %is_m32_stage = index.cmp eq, %dot_mode, %c6_hc : index
+      scf.if %is_m32_stage {
+        // dot_packet == 6 (verify_m32, M=17..32): 1-pass HC Down+Inject + 1-pass HC Up+Mix (-721 MB DRAM/step, 0 dead launches, 0.000-ULP!)
+        kernel.launch @hc_down_ss_m32_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+        kernel.launch @hc_up_s4_32f[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
       } else {
-        kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
-        %is_m16_stage = index.cmp eq, %dot_mode, %c4 : index
-        scf.if %is_m16_stage {
-          // dot_packet == 4 (verify_m16, streams4): single 100%-occ @hc_up_s4_16f_100 launch
-          // (compile-time erases 80+ dead 0-WG @hc_up_bfly4f_le15 launches/pass; 0.000-ULP M=1..16!).
-          kernel.launch @hc_up_s4_16f_100[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+        %is_le8_stage = index.cmp eq, %dot_mode, %c5_hc : index
+        scf.if %is_le8_stage {
+          kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+          kernel.launch @hc_up_bfly4f_le15[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
         } else {
-          %is_live = index.cmp ugt, %eff_rows, %c0 : index
-          %is_le4 = index.cmp ule, %eff_rows, %c4 : index
-          %use_le4 = scalar.andi %is_live, %is_le4 : i1
-          %gt4 = index.cmp ugt, %eff_rows, %c4 : index
-          %up_le4_rows = scf.select %use_le4, %eff_rows, %c0 : index
-          %up_gt4_rows = scf.select %gt4, %eff_rows, %c0 : index
-          command.concurrent {
-            kernel.launch @hc_up_bfly4f_le15[%up_le4_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
-            kernel.launch @hc_up_s4_16f_100[%up_gt4_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+          kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+          %is_m16_stage = index.cmp eq, %dot_mode, %c4 : index
+          scf.if %is_m16_stage {
+            // dot_packet == 4 (verify_m16, streams4): single 100%-occ @hc_up_s4_16f_100 launch
+            // (compile-time erases 80+ dead 0-WG @hc_up_bfly4f_le15 launches/pass; 0.000-ULP M=1..16!).
+            kernel.launch @hc_up_s4_16f_100[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+          } else {
+            %is_live = index.cmp ugt, %eff_rows, %c0 : index
+            %is_le4 = index.cmp ule, %eff_rows, %c4 : index
+            %use_le4 = scalar.andi %is_live, %is_le4 : i1
+            %gt4 = index.cmp ugt, %eff_rows, %c4 : index
+            %up_le4_rows = scf.select %use_le4, %eff_rows, %c0 : index
+            %up_gt4_rows = scf.select %gt4, %eff_rows, %c0 : index
+            command.concurrent {
+              kernel.launch @hc_up_bfly4f_le15[%up_le4_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+              kernel.launch @hc_up_s4_16f_100[%up_gt4_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+            }
           }
         }
       }

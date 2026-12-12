@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 5)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 6)]
 
 func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
 
@@ -124,6 +124,9 @@ kernel.decl @q8_dec_g4_le8_4w(%active_rows: index, %outputs_arg: index) launch(%
 kernel.decl @q8_dec_g4_le8_2w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 kernel.decl @q8_dec_g4_le4_2w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 kernel.decl @q8_dec_m16_nodup_4w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m32_nodup_1w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m32_nodup_2w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @q8_dec_m32_nodup_4w(%active_rows: index, %outputs_arg: index) launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
 // Single-launch M=1..5 DRAM-roof router (ZERO extra zero-grid dispatches for M<=5!).
 template.decl @flash_next.dense_q8_small_m(%split_scales: i1, %dot_count: index, %inputs: index, %outputs: index, %blocks: index, %span: buffer, %input: buffer, %weight: view<[%outputs]x[%blocks]x34xi8>, %output: buffer)
@@ -151,9 +154,11 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
       %c2_q = index.constant 2 : index
       %c3_q = index.constant 3 : index
       %c5_q = index.constant 5 : index
+      %c6_q = index.constant 6 : index
       %is_dp2_q = index.cmp eq, %dp_q, %c2_q : index
       %is_dp3_q = index.cmp eq, %dp_q, %c3_q : index
       %is_dp5_q = index.cmp eq, %dp_q, %c5_q : index
+      %is_dp6_q = index.cmp eq, %dp_q, %c6_q : index
       scf.if %is_dp2_q {
         // dec_ud (M==1): 88-VGPR 2-row/wave x 8-K-block @q8_dec_g2_m1_8w for N<=2048 (195.8 GB/s ssm_out/attn_out, 2.12x kv512!)
         %is_wide_m1 = index.cmp ugt, %outputs, %c2048 : index
@@ -177,6 +182,19 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
             }
           }
         } else {
+          scf.if %is_dp6_q {
+            %n_le512_6 = index.cmp ule, %outputs, %c512 : index
+            scf.if %n_le512_6 {
+              kernel.launch @q8_dec_m32_nodup_1w[%dot_count, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+            } else {
+              %n_gt2k_6 = index.cmp ugt, %outputs, %c2048 : index
+              scf.if %n_gt2k_6 {
+                kernel.launch @q8_dec_m32_nodup_4w[%dot_count, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+              } else {
+                kernel.launch @q8_dec_m32_nodup_2w[%dot_count, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
+              }
+            }
+          } else {
           scf.if %is_dp5_q {
             %n_le512_5 = index.cmp ule, %outputs, %c512 : index
             scf.if %n_le512_5 {
@@ -208,6 +226,7 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
             kernel.launch @q8_dec_k512_le5[%r_le5, %outputs](%inputs, %outputs, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, view<[%outputs]x[%blocks]x34xi8>, buffer)
           }
           }
+          }
         }
       }
     } else {
@@ -217,11 +236,15 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
     %c2_dp = index.constant 2 : index
     %c3_dp = index.constant 3 : index
     %c5_dp = index.constant 5 : index
+    %c6_dp = index.constant 6 : index
     %dp_is2 = index.cmp eq, %dp_sm, %c2_dp : index
     %dp_is3 = index.cmp eq, %dp_sm, %c3_dp : index
     %dp_is5 = index.cmp eq, %dp_sm, %c5_dp : index
+    %dp_is6 = index.cmp eq, %dp_sm, %c6_dp : index
+    %dp6_handled = scalar.andi %use_split, %dp_is6 : i1
     %dp_le4_0 = scalar.ori %dp_is2, %dp_is3 : i1
-    %dp_le4 = scalar.ori %dp_le4_0, %dp_is5 : i1
+    %dp_le4_1 = scalar.ori %dp_le4_0, %dp_is5 : i1
+    %dp_le4 = scalar.ori %dp_le4_1, %dp6_handled : i1
     %not_dp_le4 = scalar.xori %dp_le4, %true_v : i1
     %cap_gt5 = index.cmp ugt, %cap, %c4 : index
     %need_fb = scalar.andi %cap_gt5, %not_dp_le4 : i1
