@@ -110,10 +110,13 @@ command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) 
   %c0_r = index.constant 0 : index
   %c2_r = index.constant 2 : index
   %c3_r = index.constant 3 : index
+  %c4_r = index.constant 4 : index
   %c5_r = index.constant 5 : index
+  %c8_r = index.constant 8 : index
   %c64_r = index.constant 64 : index
   %is_dp2 = index.cmp eq, %dp_r, %c2_r : index
   %is_dp3 = index.cmp eq, %dp_r, %c3_r : index
+  %is_dp4 = index.cmp eq, %dp_r, %c4_r : index
   %is_dp5 = index.cmp eq, %dp_r, %c5_r : index
   %is_le4_dp0 = scalar.ori %is_dp2, %is_dp3 : i1
   %is_le4_dp = scalar.ori %is_le4_dp0, %is_dp5 : i1
@@ -123,7 +126,7 @@ command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) 
   %is_narrow_r = index.cmp ne, %dp_r, %c0_r : index
   %narrow_overlap = scalar.andi %overlap, %is_narrow_r : i1
   scf.if %use_fused {
-    // dot_packet == 2|3 (M<=4 decode: dec_ud, dec_ball, dec32k, dec128k):
+    // dot_packet == 2|3|5 (M<=8 decode):
     // 1-launch 64-VGPR vec4 @q4_route_fused_top10 || shared_gate_up (eliminates 39 route_top10 launches + 39 barriers!)
     command.concurrent {
       kernel.launch @q4_route_fused_top10[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate, %ids, %weights, %cnt_buf) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer, buffer, buffer, buffer)
@@ -131,13 +134,27 @@ command.def public @flash_next_route_cnt(%workload_count: index, %layer: index) 
     }
   } else {
     scf.if %narrow_overlap {
-      // dot_packet == 1|4 (streams4 M=5..16): keep 8KiB-LDS q4_route_wmma_small (0 WGP LDS contention w/ shared_m9_16) + vec4 @route_top10!
-      command.concurrent {
-        command.serial {
-          command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
-          kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+      scf.if %is_dp4 {
+        %le8_r = index.cmp ule, %workload_count, %c8_r : index
+        %w_fused = scf.select %le8_r, %workload_count, %c0_r : index
+        %w_sep = scf.select %le8_r, %c0_r, %workload_count : index
+        command.concurrent {
+          kernel.launch @q4_route_fused_top10[%w_fused](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate, %ids, %weights, %cnt_buf) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer, buffer, buffer, buffer)
+          command.serial {
+            command.launch @route_project[%w_sep](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+            kernel.launch @route_top10[%w_sep](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+          }
+          command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
         }
-        command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+      } else {
+        // dot_packet == 1|6 (streams M=17..32): 8KiB-LDS q4_route_wmma_small + vec4 @route_top10!
+        command.concurrent {
+          command.serial {
+            command.launch @route_project[%workload_count](%span, %input, %route_weight, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+            kernel.launch @route_top10[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+          }
+          command.launch @flash_next_shared_expert_gate_up[%workload_count, %layer](%parameters, %span, %input, %shared_hidden) : [index, index](buffer, buffer, buffer, buffer)
+        }
       }
     } else {
       scf.if %overlap {

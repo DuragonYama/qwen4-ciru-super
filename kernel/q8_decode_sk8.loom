@@ -1914,77 +1914,127 @@ func.def inline @q8_dec_g4_le8_2pass_body(%cap: index, %out_cap: index, %k: inde
   %t0_s = scf.select %t0_ok, %at, %c0 : index
   %t0_b = index.assume %t0_s [ge(%t0_s, 0), lt(%t0_s, %cap)] : index
   %x0_o = index.scale %t0_b, %in_row_b : index, offset -> offset
-  %at4 = index.add %at, %c4 : index
-  %t4_ok = index.cmp ult, %at4, %end : index
-  %t4_s = scf.select %t4_ok, %at4, %c0 : index
-  %t4_b = index.assume %t4_s [ge(%t4_s, 0), lt(%t4_s, %cap)] : index
-  %x4_o = index.scale %t4_b, %in_row_b : index, offset -> offset
+  %has_hi = index.cmp ugt, %end, %c4 : index
+  scf.if %has_hi {
+    %at4 = index.add %at, %c4 : index
+    %t4_ok = index.cmp ult, %at4, %end : index
+    %t4_s = scf.select %t4_ok, %at4, %c0 : index
+    %t4_b = index.assume %t4_s [ge(%t4_s, 0), lt(%t4_s, %cap)] : index
+    %x4_o = index.scale %t4_b, %in_row_b : index, offset -> offset
 
-  %a0f, %b0f, %a4f, %b4f = scf.for %bb = [%c0 to %blocks step %c4](%a0 = %z_f : f32, %b0 = %z_f : f32, %a4 = %z_f : f32, %b4 = %z_f : f32) -> (f32, f32, f32, f32) {
-    %b = index.add %bb, %j : index
-    %so0 = index.scale %b, %b8 : index, offset -> offset
-    %so = index.add %scale_base, %so0 : offset
-    %co0 = index.scale %b, %b128 : index, offset -> offset
-    %co = index.add %code_base, %co0 : offset
-    %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
-    %cv = buffer.view %weight[%co] : buffer -> view<16xi8>
-    %sh = view.load %sv[%c0] : view<1xf16> -> f16
-    %qi = vector.load %cv[%c0] : view<16xi8> -> vector<16xi8>
-    %ab_i = index.add %bb, %aj : index
-    %ik = index.scale %ab_i, %b64 : index, offset -> offset
-    %i0l = index.add %x0_o, %ik : offset
-    %i0h = index.add %i0l, %b32 : offset
-    %iv0l = buffer.view %input[%i0l] : buffer -> view<16xbf16>
-    %iv0h = buffer.view %input[%i0h] : buffer -> view<16xbf16>
-    %x0_lo = vector.load %iv0l[%c0] : view<16xbf16> -> vector<16xbf16>
-    %x0_hi = vector.load %iv0h[%c0] : view<16xbf16> -> vector<16xbf16>
-    %sc0 = scalar.extf %sh : f16 to f32
-    %sc1, %_s1 = kernel.subgroup.shuffle<xor> %sc0, %x1, %w32 : f32, i32, i32
-    %sc2, %_s2 = kernel.subgroup.shuffle<xor> %sc0, %x2, %w32 : f32, i32, i32
-    %sc3, %_s3 = kernel.subgroup.shuffle<xor> %sc0, %x3, %w32 : f32, i32, i32
-    %q_own = vector.sitofp %qi : vector<16xi8> to vector<16xbf16>
-    %q_p, %_q = kernel.subgroup.shuffle<xor> %q_own, %x16, %w32 : vector<16xbf16>, i32, i32
-    %q_lo = vector.select %choose_lo, %q_own, %q_p : vector<16xbf16>
-    %q_hi = vector.select %choose_lo, %q_p, %q_own : vector<16xbf16>
-    %rl = vector.fragment<rhs> %q_lo shape [%c16, %c16] : vector<16xbf16>
-    %rh = vector.fragment<rhs> %q_hi shape [%c16, %c16] : vector<16xbf16>
-    %na0, %nb0 = func.call @q8_dec_g4_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x0_lo, %x0_hi, %j, %a0, %b0) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
-    %i4l = index.add %x4_o, %ik : offset
-    %i4h = index.add %i4l, %b32 : offset
-    %iv4l = buffer.view %input[%i4l] : buffer -> view<16xbf16>
-    %iv4h = buffer.view %input[%i4h] : buffer -> view<16xbf16>
-    %x4_lo = vector.load %iv4l[%c0] : view<16xbf16> -> vector<16xbf16>
-    %x4_hi = vector.load %iv4h[%c0] : view<16xbf16> -> vector<16xbf16>
-    %na4, %nb4 = func.call @q8_dec_g4_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x4_lo, %x4_hi, %j, %a4, %b4) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
-    scf.yield %na0, %nb0, %na4, %nb4 : f32, f32, f32, f32
-  }
-  scf.if %is_j0 {
-    %ok0 = index.cmp ult, %lhalf, %end : index
-    scf.if %ok0 {
-      %r0 = index.assume %lhalf [ge(%lhalf, 0), lt(%lhalf, %out_cap)] : index
-      %bf0 = scalar.fptrunc %a0f : f32 to bf16
-      view.store %bf0, %ov[%r0, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+    %a0f, %b0f, %a4f, %b4f = scf.for %bb = [%c0 to %blocks step %c4](%a0 = %z_f : f32, %b0 = %z_f : f32, %a4 = %z_f : f32, %b4 = %z_f : f32) -> (f32, f32, f32, f32) {
+      %b = index.add %bb, %j : index
+      %so0 = index.scale %b, %b8 : index, offset -> offset
+      %so = index.add %scale_base, %so0 : offset
+      %co0 = index.scale %b, %b128 : index, offset -> offset
+      %co = index.add %code_base, %co0 : offset
+      %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
+      %cv = buffer.view %weight[%co] : buffer -> view<16xi8>
+      %sh = view.load %sv[%c0] : view<1xf16> -> f16
+      %qi = vector.load %cv[%c0] : view<16xi8> -> vector<16xi8>
+      %ab_i = index.add %bb, %aj : index
+      %ik = index.scale %ab_i, %b64 : index, offset -> offset
+      %i0l = index.add %x0_o, %ik : offset
+      %i0h = index.add %i0l, %b32 : offset
+      %iv0l = buffer.view %input[%i0l] : buffer -> view<16xbf16>
+      %iv0h = buffer.view %input[%i0h] : buffer -> view<16xbf16>
+      %x0_lo = vector.load %iv0l[%c0] : view<16xbf16> -> vector<16xbf16>
+      %x0_hi = vector.load %iv0h[%c0] : view<16xbf16> -> vector<16xbf16>
+      %sc0 = scalar.extf %sh : f16 to f32
+      %sc1, %_s1 = kernel.subgroup.shuffle<xor> %sc0, %x1, %w32 : f32, i32, i32
+      %sc2, %_s2 = kernel.subgroup.shuffle<xor> %sc0, %x2, %w32 : f32, i32, i32
+      %sc3, %_s3 = kernel.subgroup.shuffle<xor> %sc0, %x3, %w32 : f32, i32, i32
+      %q_own = vector.sitofp %qi : vector<16xi8> to vector<16xbf16>
+      %q_p, %_q = kernel.subgroup.shuffle<xor> %q_own, %x16, %w32 : vector<16xbf16>, i32, i32
+      %q_lo = vector.select %choose_lo, %q_own, %q_p : vector<16xbf16>
+      %q_hi = vector.select %choose_lo, %q_p, %q_own : vector<16xbf16>
+      %rl = vector.fragment<rhs> %q_lo shape [%c16, %c16] : vector<16xbf16>
+      %rh = vector.fragment<rhs> %q_hi shape [%c16, %c16] : vector<16xbf16>
+      %na0, %nb0 = func.call @q8_dec_g4_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x0_lo, %x0_hi, %j, %a0, %b0) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
+      %i4l = index.add %x4_o, %ik : offset
+      %i4h = index.add %i4l, %b32 : offset
+      %iv4l = buffer.view %input[%i4l] : buffer -> view<16xbf16>
+      %iv4h = buffer.view %input[%i4h] : buffer -> view<16xbf16>
+      %x4_lo = vector.load %iv4l[%c0] : view<16xbf16> -> vector<16xbf16>
+      %x4_hi = vector.load %iv4h[%c0] : view<16xbf16> -> vector<16xbf16>
+      %na4, %nb4 = func.call @q8_dec_g4_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x4_lo, %x4_hi, %j, %a4, %b4) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
+      scf.yield %na0, %nb0, %na4, %nb4 : f32, f32, f32, f32
     }
-    %r2_r = index.add %lhalf, %c2 : index
-    %ok2 = index.cmp ult, %r2_r, %end : index
-    scf.if %ok2 {
-      %r2 = index.assume %r2_r [ge(%r2_r, 0), lt(%r2_r, %out_cap)] : index
-      %bf2 = scalar.fptrunc %b0f : f32 to bf16
-      view.store %bf2, %ov[%r2, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+    scf.if %is_j0 {
+      %ok0 = index.cmp ult, %lhalf, %end : index
+      scf.if %ok0 {
+        %r0 = index.assume %lhalf [ge(%lhalf, 0), lt(%lhalf, %out_cap)] : index
+        %bf0 = scalar.fptrunc %a0f : f32 to bf16
+        view.store %bf0, %ov[%r0, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
+      %r2_r = index.add %lhalf, %c2 : index
+      %ok2 = index.cmp ult, %r2_r, %end : index
+      scf.if %ok2 {
+        %r2 = index.assume %r2_r [ge(%r2_r, 0), lt(%r2_r, %out_cap)] : index
+        %bf2 = scalar.fptrunc %b0f : f32 to bf16
+        view.store %bf2, %ov[%r2, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
+      %r4_r = index.add %lhalf, %c4 : index
+      %ok4 = index.cmp ult, %r4_r, %end : index
+      scf.if %ok4 {
+        %r4 = index.assume %r4_r [ge(%r4_r, 0), lt(%r4_r, %out_cap)] : index
+        %bf4 = scalar.fptrunc %a4f : f32 to bf16
+        view.store %bf4, %ov[%r4, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
+      %r6_r = index.add %lhalf, %c6 : index
+      %ok6 = index.cmp ult, %r6_r, %end : index
+      scf.if %ok6 {
+        %r6 = index.assume %r6_r [ge(%r6_r, 0), lt(%r6_r, %out_cap)] : index
+        %bf6 = scalar.fptrunc %b4f : f32 to bf16
+        view.store %bf6, %ov[%r6, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
     }
-    %r4_r = index.add %lhalf, %c4 : index
-    %ok4 = index.cmp ult, %r4_r, %end : index
-    scf.if %ok4 {
-      %r4 = index.assume %r4_r [ge(%r4_r, 0), lt(%r4_r, %out_cap)] : index
-      %bf4 = scalar.fptrunc %a4f : f32 to bf16
-      view.store %bf4, %ov[%r4, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+  } else {
+    %a0f_s, %b0f_s = scf.for %bb = [%c0 to %blocks step %c4](%a0 = %z_f : f32, %b0 = %z_f : f32) -> (f32, f32) {
+      %b = index.add %bb, %j : index
+      %so0 = index.scale %b, %b8 : index, offset -> offset
+      %so = index.add %scale_base, %so0 : offset
+      %co0 = index.scale %b, %b128 : index, offset -> offset
+      %co = index.add %code_base, %co0 : offset
+      %sv = buffer.view %weight[%so] : buffer -> view<1xf16>
+      %cv = buffer.view %weight[%co] : buffer -> view<16xi8>
+      %sh = view.load %sv[%c0] : view<1xf16> -> f16
+      %qi = vector.load %cv[%c0] : view<16xi8> -> vector<16xi8>
+      %ab_i = index.add %bb, %aj : index
+      %ik = index.scale %ab_i, %b64 : index, offset -> offset
+      %i0l = index.add %x0_o, %ik : offset
+      %i0h = index.add %i0l, %b32 : offset
+      %iv0l = buffer.view %input[%i0l] : buffer -> view<16xbf16>
+      %iv0h = buffer.view %input[%i0h] : buffer -> view<16xbf16>
+      %x0_lo = vector.load %iv0l[%c0] : view<16xbf16> -> vector<16xbf16>
+      %x0_hi = vector.load %iv0h[%c0] : view<16xbf16> -> vector<16xbf16>
+      %sc0 = scalar.extf %sh : f16 to f32
+      %sc1, %_s1 = kernel.subgroup.shuffle<xor> %sc0, %x1, %w32 : f32, i32, i32
+      %sc2, %_s2 = kernel.subgroup.shuffle<xor> %sc0, %x2, %w32 : f32, i32, i32
+      %sc3, %_s3 = kernel.subgroup.shuffle<xor> %sc0, %x3, %w32 : f32, i32, i32
+      %q_own = vector.sitofp %qi : vector<16xi8> to vector<16xbf16>
+      %q_p, %_q = kernel.subgroup.shuffle<xor> %q_own, %x16, %w32 : vector<16xbf16>, i32, i32
+      %q_lo = vector.select %choose_lo, %q_own, %q_p : vector<16xbf16>
+      %q_hi = vector.select %choose_lo, %q_p, %q_own : vector<16xbf16>
+      %rl = vector.fragment<rhs> %q_lo shape [%c16, %c16] : vector<16xbf16>
+      %rh = vector.fragment<rhs> %q_hi shape [%c16, %c16] : vector<16xbf16>
+      %na0, %nb0 = func.call @q8_dec_g4_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x0_lo, %x0_hi, %j, %a0, %b0) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
+      scf.yield %na0, %nb0 : f32, f32
     }
-    %r6_r = index.add %lhalf, %c6 : index
-    %ok6 = index.cmp ult, %r6_r, %end : index
-    scf.if %ok6 {
-      %r6 = index.assume %r6_r [ge(%r6_r, 0), lt(%r6_r, %out_cap)] : index
-      %bf6 = scalar.fptrunc %b4f : f32 to bf16
-      view.store %bf6, %ov[%r6, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+    scf.if %is_j0 {
+      %ok0 = index.cmp ult, %lhalf, %end : index
+      scf.if %ok0 {
+        %r0 = index.assume %lhalf [ge(%lhalf, 0), lt(%lhalf, %out_cap)] : index
+        %bf0 = scalar.fptrunc %a0f_s : f32 to bf16
+        view.store %bf0, %ov[%r0, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
+      %r2_r = index.add %lhalf, %c2 : index
+      %ok2 = index.cmp ult, %r2_r, %end : index
+      scf.if %ok2 {
+        %r2 = index.assume %r2_r [ge(%r2_r, 0), lt(%r2_r, %out_cap)] : index
+        %bf2 = scalar.fptrunc %b0f_s : f32 to bf16
+        view.store %bf2, %ov[%r2, %my_col] : bf16, view<[%out_cap]x[%n]xbf16>
+      }
     }
   }
   func.return

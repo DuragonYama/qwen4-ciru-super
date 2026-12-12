@@ -63,6 +63,10 @@ kernel.decl @dflash_head_plan() launch(%epoch: buffer, %origins: buffer, %block_
 
 kernel.decl @g4_h256_q8_pack_cap(%active_rows: index) launch(%row_cap: index, %span_arg: buffer, %in_arg: buffer, %q8_arg: buffer, %sc_arg: buffer)
 
+kernel.decl @g4_head_m16(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+
+kernel.decl @g4_head_m16_short(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+
 kernel.decl @g4_head_m32(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 
 kernel.decl @g4_head_m32_short(%live_rows: index) launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
@@ -313,9 +317,23 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
     command.launch @dflash_project_q4k[%live_masked, %max_masked, %d_hid, %d_sel](%masked_epoch, %masked, %w_sel_h, %sel_h) : [index, index, index, index](buffer, buffer, view<256x8x144xi8>, buffer)
     command.serial {
       kernel.launch @g4_h256_q8_pack_cap[%live_masked](%max_masked, %masked_epoch, %masked, %masked_q8, %masked_sc) : [index](index, buffer, buffer, buffer, buffer)
-      command.concurrent {
-        kernel.launch @g4_head_m32_short[%short_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
-        kernel.launch @g4_head_m32[%full_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+      scf.if %need_m32_pad {
+        %hd_is_le16 = index.cmp ule, %live_masked, %c16 : index
+        %short_m16_rows = scf.select %hd_is_le16, %short_head_rows, %c0 : index
+        %short_m32_rows = scf.select %hd_is_le16, %c0, %short_head_rows : index
+        %full_m16_rows = scf.select %hd_is_le16, %full_head_rows, %c0 : index
+        %full_m32_rows = scf.select %hd_is_le16, %c0, %full_head_rows : index
+        command.concurrent {
+          kernel.launch @g4_head_m16_short[%short_m16_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m32_short[%short_m32_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m16[%full_m16_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m32[%full_m32_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        }
+      } else {
+        command.concurrent {
+          kernel.launch @g4_head_m16_short[%short_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+          kernel.launch @g4_head_m16[%full_head_rows](%false, %max_masked, %x_rows, %masked_epoch, %masked_q8, %masked_sc, %w_lm_head, %logits) : [index](i1, index, index, buffer, buffer, buffer, view<263219200xi8>, buffer)
+        }
       }
       kernel.launch @dflash_topk16[%live_masked](%epoch, %origins, %masked_epoch, %span_meta, %head_plan, %carry, %logits, %top_ids, %top_scores) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     }

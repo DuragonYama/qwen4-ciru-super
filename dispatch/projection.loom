@@ -148,7 +148,14 @@ command.def public @flash_next_gdn_attention(%workload_count: index, %span_count
         kernel.launch @g4_dec_qkvz_m32[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
       } else {
         scf.if %is_dp_m16_p {
-          kernel.launch @g4_dec_qkvz_m16[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+          %c4_qv = index.constant 4 : index
+          %qv_le4 = index.cmp ule, %workload_count, %c4_qv : index
+          %qv_rd = scf.select %qv_le4, %workload_count, %c0 : index
+          %qv_r16 = scf.select %qv_le4, %c0, %workload_count : index
+          command.concurrent {
+            kernel.launch @g4_dec_qkvz[%qv_rd, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+            kernel.launch @g4_dec_qkvz_m16[%qv_r16, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
+          }
         } else {
           kernel.launch @g4_dec_qkvz[%workload_count, %c8192, %value_width](%tokens, %c8192, %value_width, %counter_words_f, %span, %xq, %xsc, %qkv_weight, %z_weight, %qkv_f, %z, %counters_f) : [index, index, index](index, index, index, index, buffer, buffer, buffer, view<256x265x32xi32>, view<128x265x32xi32>, buffer, buffer, buffer)
         }

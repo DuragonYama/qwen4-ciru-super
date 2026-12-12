@@ -145,9 +145,21 @@ command.def public @flash_next_shared_expert_gate_up(%workload_count: index, %la
           // dot_packet == 5 (verify_le8, M=5..8): 120-VGPR @q4_shared_bf16_g2_le8_2w (1 launch, 0 dead launches!)
           kernel.launch @q4_shared_bf16_g2_le8_2w[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
         } else {
-          // dot_packet == 4 (verify_m16, M=16 streams4; @q4_shared_bf16_m9_16 is 0-ULP for all M=0..16):
-          // compile-time erase 40 dead @q4_shared_bf16_g2_le8_2w launches/pass!
-          kernel.launch @q4_shared_bf16_m9_16[%workload_count](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+          // dot_packet == 4 (verify_m16, M=0..16): live-M fast path (<=4 -> le4_2w, 5..8 -> le8_2w, 9..16 -> m9_16)
+          %c4_sh4 = index.constant 4 : index
+          %sh_is_le4 = index.cmp ule, %workload_count, %c4_sh4 : index
+          %sh_gt4 = index.cmp ugt, %workload_count, %c4_sh4 : index
+          %sh_is_le8 = index.cmp ule, %workload_count, %c8 : index
+          %sh_is_5_8 = scalar.andi %sh_gt4, %sh_is_le8 : i1
+          %sh_gt8 = index.cmp ugt, %workload_count, %c8 : index
+          %sh_r_le4 = scf.select %sh_is_le4, %workload_count, %c0 : index
+          %sh_r_le8 = scf.select %sh_is_5_8, %workload_count, %c0 : index
+          %sh_r_m16 = scf.select %sh_gt8, %workload_count, %c0 : index
+          command.concurrent {
+            kernel.launch @q4_shared_bf16_g2_le4_2w[%sh_r_le4](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+            kernel.launch @q4_shared_bf16_g2_le8_2w[%sh_r_le8](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+            kernel.launch @q4_shared_bf16_m9_16[%sh_r_m16](%span, %input, %shared_gate_weight, %shared_up_weight, %shared_hidden) : [index](buffer, buffer, view<512x64x34xi8>, view<512x64x34xi8>, buffer)
+          }
         }
       }
     }

@@ -61,8 +61,10 @@ command.def public @qsa_split_attention(%query_count: index, %maximum_queries: i
             %multi_q = index.cmp uge, %query_count, %c8 : index
             %pair_q = scf.select %multi_q, %query_count, %c0 : index
             %single_q = scf.select %multi_q, %c0, %query_count : index
-            kernel.launch @qsa_attention_partial_pair[%pair_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-            kernel.launch @qsa_attention_partial_dec_m4[%single_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            command.concurrent {
+              kernel.launch @qsa_attention_partial_pair[%pair_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+              kernel.launch @qsa_attention_partial_dec_m4[%single_q](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            }
           }
         } else {
           kernel.launch @qsa_attention_partial_dec_m4[%query_count](%key_origin, %value_origin, %span, %mapping, %rows, %queries, %query_gate, %arena, %selected_blocks, %partials) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)

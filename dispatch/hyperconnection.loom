@@ -118,7 +118,7 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
         %is_le8_stage = index.cmp eq, %dot_mode, %c5_hc : index
         scf.if %is_le8_stage {
           kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
-          kernel.launch @hc_up_bfly4f_le15[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
+          kernel.launch @hc_up_s4_16f_100[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
         } else {
           kernel.launch @hc_down_ss_m8_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
           %is_m16_stage = index.cmp eq, %dot_mode, %c4 : index
