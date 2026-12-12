@@ -43,6 +43,8 @@ kernel.decl @dflash_rmsnorm_f32(%max_rows: index) launch(%capacity: index, %epoc
 
 kernel.decl @dflash_conv(%max_rows: index) launch(%capacity: index, %branch: index, %add_residual: i1, %epoch: buffer, %input: buffer, %dyn: buffer, %base: buffer, %output: buffer)
 
+kernel.decl @dflash_conv_rmsnorm_f32(%max_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %dyn: buffer, %base: buffer, %norm_weight: buffer, %residual: buffer, %norm_output: buffer)
+
 kernel.decl @dflash_swiglu(%max_rows: index) launch(%capacity: index, %epoch: buffer, %gate: buffer, %up: buffer, %output: buffer)
 
 kernel.decl @dflash_swiglu_q8(%live_rows: index, %outputs: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %w_gate: buffer, %w_up: buffer, %output: buffer)
@@ -223,10 +225,13 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
   %d_q = index.constant 2048 : index
   %d_kv = index.constant 256 : index
   %d_ffn = index.constant 6144 : index
+  %c4_last = index.constant 4 : index
   %false = scalar.constant false : i1
   %true = scalar.constant true : i1
+  %w_an0 = command.parameter %parameters, "blk.{}.attn_norm.weight"[%c0] : view<2048xf32>
+  %w_out_norm = command.parameter %parameters, "output_norm.weight" : view<2048xf32>
+  kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_an0, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
   scf.for %layer = [%c0 to %c5 step %c1] unroll {
-    %w_an = command.parameter %parameters, "blk.{}.attn_norm.weight"[%layer] : view<2048xf32>
     %w_acp = command.parameter %parameters, "blk.{}.attn_conv_proj.weight"[%layer] : view<512x64x34xi8>
     %w_acb = command.parameter %parameters, "blk.{}.attn_conv_base"[%layer] : view<2x2x2048xf32>
     %w_q = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<2048x64x34xi8>
@@ -242,7 +247,6 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
     %w_fu = command.parameter %parameters, "blk.{}.ffn_up.weight"[%layer] : view<6144x64x34xi8>
     %w_fd = command.parameter %parameters, "blk.{}.ffn_down.weight"[%layer] : view<2048x192x34xi8>
     // Attention sublayer (disjoint Q/K/V and Q/K prep run concurrently)
-    kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_an, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
     command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_acp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<512x64x34xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_acb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
     command.concurrent {
@@ -257,10 +261,9 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
     kernel.launch @dflash_attn_lds_split[%live_halves, %attn_splits](%layer, %block_epoch, %span_meta, %q_f32, %k_f32, %v_bf, %carry, %pacc, %pml) : [index, index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     kernel.launch @dflash_attn_lds_combine[%live_blocks](%block_epoch, %pacc, %pml, %attn_out) : [index](buffer, buffer, buffer, buffer)
     command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_q, %d_hid](%block_epoch, %attn_out, %w_o, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x64x34xi8>, buffer)
-    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_acb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
+    kernel.launch @dflash_conv_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %o_proj, %conv_dyn, %w_acb, %w_fn, %x_res, %h_norm) : [index](index, buffer, buffer, buffer, view<2x2x2048xf32>, view<2048xf32>, buffer, buffer)
     // FFN sublayer: fused Q8_0 gate+up+SwiGLU for <16 rows (M=8 single-stream decode);
     // concurrent WMMA gate+up + SwiGLU for >=16 rows (multi-stream cohorts).
-    kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_fn, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
     command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_hid, %d_conv](%block_epoch, %h_norm, %w_fcp, %conv_dyn) : [index, index, index, index](buffer, buffer, view<512x64x34xi8>, buffer)
     kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c0, %false, %block_epoch, %h_norm, %conv_dyn, %w_fcb, %h_conv) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
     %c16_ffn = index.constant 16 : index
@@ -274,15 +277,21 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
     }
     kernel.launch @dflash_swiglu[%mat_ffn_rows](%max_blocks, %block_epoch, %ffn_gate, %ffn_up, %ffn_mid) : [index](index, buffer, buffer, buffer, buffer)
     command.launch @dflash_project_q8[%live_blocks, %max_blocks, %d_ffn, %d_hid](%block_epoch, %ffn_mid, %w_fd, %o_proj) : [index, index, index, index](buffer, buffer, view<2048x192x34xi8>, buffer)
-    kernel.launch @dflash_conv[%live_blocks](%max_blocks, %c1, %true, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %x_res) : [index](index, index, i1, buffer, buffer, buffer, view<2x2x2048xf32>, buffer)
+    %is_l4 = index.cmp eq, %layer, %c4_last : index
+    %next_l_raw = index.add %layer, %c1 : index
+    %next_l = index.min %next_l_raw, %c4_last : index
+    scf.if %is_l4 {
+      kernel.launch @dflash_conv_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %w_out_norm, %x_res, %h_norm) : [index](index, buffer, buffer, buffer, view<2x2x2048xf32>, view<2048xf32>, buffer, buffer)
+    } else {
+      %w_next_an = command.parameter %parameters, "blk.{}.attn_norm.weight"[%next_l] : view<2048xf32>
+      kernel.launch @dflash_conv_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %o_proj, %conv_dyn, %w_fcb, %w_next_an, %x_res, %h_norm) : [index](index, buffer, buffer, buffer, view<2x2x2048xf32>, view<2048xf32>, buffer, buffer)
+    }
   }
-  // 4. Final output_norm + extract masked positions 1..7 + selector_hidden + batched lm_head + top-16 + coupled chain
-  %w_out_norm = command.parameter %parameters, "output_norm.weight" : view<2048xf32>
+  // 4. Extract masked positions 1..(bsize-1) + selector_hidden + batched lm_head + top-16 + coupled chain
   %w_sel_h = command.parameter %parameters, "selector_hidden.weight" : view<256x64x34xi8>
   %w_sel_pred = command.parameter %parameters, "selector_predecessor.weight" : view<248320x8x34xi8>
   %w_sel_succ = command.parameter %parameters, "selector_successor.weight" : view<248320x8x34xi8>
   %w_lm_head = command.parameter %vocabulary_parameters, "output.weight" : view<263219200xi8>
-  kernel.launch @dflash_rmsnorm_f32[%live_blocks](%max_blocks, %block_epoch, %x_res, %w_out_norm, %h_norm) : [index](index, buffer, buffer, view<2048xf32>, buffer)
   %masked_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
   %masked_bytes = index.scale %max_masked, %h_bf_stride : index, offset -> offset
   %sel_h_stride = index.constant 512 : offset

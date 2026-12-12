@@ -505,13 +505,206 @@ kernel.def target(@dflash_wave32) @dflash_matrix_q8_wide(%live_rows: index, %out
   kernel.return
 }
 
+// 2-byte aligned 16-byte Q8_0 code load (zero unaligned penalty on raw 34B GGML Q8_0 blocks).
+func.def inline @dflash_q8_ld16_a2(%buf: buffer, %off: offset) -> (vector<16xi8>) {
+  %v16 = buffer.view %buf[%off] : buffer -> view<8xi16>
+  %w16 = vector.load %v16[0] : view<8xi16> -> vector<8xi16>
+  %w8 = vector.bitcast %w16 : vector<8xi16> to vector<16xi8>
+  func.return %w8 : vector<16xi8>
+}
+
+// 1-pass M<=16 raw GGML Q8_0 BF16-WMMA projection (16 cols/WG, 4 K-split waves = 128t, 4 KiB LDS):
+// zero duplicate global weight loads (hw=0/1 load lo/hi 16B + xor(16) swap), step=2 pipeline(2),
+// and optional fused direct gather from %target_residual[%feat_origin] via %tail_info[row,0]!
+func.def inline @dflash_q8_wmma_m16_body(%cap: index, %inputs: index, %outputs: index, %end: index, %wg: index, %wave: index, %lane: index, %use_gather: i1, %feat_origin: offset, %tail_info: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %b2 = index.constant 2 : offset
+  %b18 = index.constant 18 : offset
+  %b34 = index.constant 34 : offset
+  %o4096 = index.constant 4096 : offset
+  %blocks = index.div %inputs, %c32 : index
+  %k16 = index.div %inputs, %c16 : index
+  %hw = index.div %lane, %c16 : index
+  %col = index.rem %lane, %c16 : index
+  %is_lo = index.cmp eq, %hw, %c0 : index
+  %choose_lo = vector.splat %is_lo : vector<16xi1>
+  %n_m1 = index.sub %outputs, %c1 : index
+  %col_gr = index.madd %wg, %c16, %col : index
+  %col_g_r = index.min %col_gr, %n_m1 : index
+  %col_g = index.assume %col_g_r [ge(%col_g_r, 0), lt(%col_g_r, %outputs)] : index
+  %row_bytes = index.scale %blocks, %b34 : index, offset -> offset
+  %row_org = index.scale %col_g, %row_bytes : index, offset -> offset
+  %last_t = index.sub %end, %c1 : index
+  %tok_lane_r = index.min %col, %last_t : index
+  %tok_lane = index.assume %tok_lane_r [ge(%tok_lane_r, 0), lt(%tok_lane_r, %cap)] : index
+  %src_tok = scf.if %use_gather -> (index) {
+    %info = buffer.view %tail_info[%o0] : buffer -> view<[%cap]x4xi32>
+    %sw = view.load %info[%tok_lane, 0] : view<[%cap]x4xi32> -> i32
+    %sv = index.cast %sw : i32 to index
+    %sb = index.assume %sv [range(%sv, 0, 32767), lt(%sv, %cap)] : index
+    scf.yield %sb : index
+  } else {
+    scf.yield %tok_lane : index
+  }
+  %xv = buffer.view %input[%feat_origin] : buffer -> view<[%cap]x[%k16]x16xbf16>
+  %ov = buffer.view %output[%o0] : buffer -> view<[%cap]x[%outputs]xbf16>
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %z_frag = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %w32 = scalar.constant 32 : i32
+  %x16 = scalar.constant 16 : i32
+  %b_per_wave = index.div %blocks, %c4 : index
+  %b_beg = index.mul %wave, %b_per_wave : index
+  %b_end = index.add %b_beg, %b_per_wave : index
+  %co_half = scf.select %is_lo, %b2, %b18 : offset
+  %racc = scf.for %b = [%b_beg to %b_end step %c1](%acc = %z8 : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+    %bd_0 = index.scale %b, %b34 : index, offset -> offset
+    %so_0 = index.add %row_org, %bd_0 : offset
+    %co_0 = index.add %so_0, %co_half : offset
+    %sv_0 = buffer.view %weight[%so_0] : buffer -> view<1xf16>
+    %hs_0 = view.load %sv_0[0] : view<1xf16> -> f16
+    %ci_0 = func.call @dflash_q8_ld16_a2(%weight, %co_0) : (buffer, offset) -> (vector<16xi8>)
+    %k0r_0 = index.mul %b, %c2 : index
+    %k1r_0 = index.add %k0r_0, %c1 : index
+    %k0_0 = index.assume %k0r_0 [ge(%k0r_0, 0), lt(%k0r_0, %k16)] : index
+    %k1_0 = index.assume %k1r_0 [ge(%k1r_0, 0), lt(%k1r_0, %k16)] : index
+    %a0b_0 = vector.load %xv[%src_tok, %k0_0, %c0] : view<[%cap]x[%k16]x16xbf16> -> vector<16xbf16>
+    %a1b_0 = vector.load %xv[%src_tok, %k1_0, %c0] : view<[%cap]x[%k16]x16xbf16> -> vector<16xbf16>
+    %sc_0 = scalar.extf %hs_0 : f16 to f32
+    %scv_0 = vector.splat %sc_0 : vector<8xf32>
+    %wb_own_0 = vector.sitofp %ci_0 : vector<16xi8> to vector<16xbf16>
+    %wb_peer_0, %_p0 = kernel.subgroup.shuffle<xor> %wb_own_0, %x16, %w32 : vector<16xbf16>, i32, i32
+    %w0b_0 = vector.select %choose_lo, %wb_own_0, %wb_peer_0 : vector<16xbf16>
+    %w1b_0 = vector.select %choose_lo, %wb_peer_0, %wb_own_0 : vector<16xbf16>
+    %l0_0 = vector.fragment<lhs> %a0b_0 shape [%c16, %c16] : vector<16xbf16>
+    %r0_0 = vector.fragment<rhs> %w0b_0 shape [%c16, %c16] : vector<16xbf16>
+    %l1_0 = vector.fragment<lhs> %a1b_0 shape [%c16, %c16] : vector<16xbf16>
+    %r1_0 = vector.fragment<rhs> %w1b_0 shape [%c16, %c16] : vector<16xbf16>
+    %p0_0 = vector.mma %l0_0, %r0_0, %z_frag : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %p1_0 = vector.mma %l1_0, %r1_0, %p0_0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %nacc = vector.fmaf %p1_0, %scv_0, %acc : vector<8xf32>
+    scf.yield %nacc : vector<8xf32>
+  }
+  // 4-wave K-split LDS reduction (4 KiB = view<4x16x16xf32>, 1 WG barrier)
+  %lds_b = buffer.alloca<workgroup> align(16) %o4096 : buffer
+  %lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x16xf32>
+  scf.for %ei = [%c0 to %c8 step %c1] unroll schedule(linear) {
+    %tok = index.madd %ei, %c2, %hw : index
+    %vf = vector.extract %racc[%ei] : vector<8xf32> -> f32
+    view.store %vf, %lds[%wave, %tok, %col] : f32, view<4x16x16xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %w_tok0 = index.mul %wave, %c4 : index
+  %h_tok0 = index.madd %hw, %c2, %w_tok0 : index
+  scf.for %ti = [%c0 to %c2 step %c1] unroll schedule(linear) {
+    %lr_r = index.add %h_tok0, %ti : index
+    %lr = index.min %lr_r, %c15 : index
+    %live = index.cmp ult, %lr, %end : index
+    scf.if %live {
+      %p0 = view.load %lds[%c0, %lr, %col] : view<4x16x16xf32> -> f32
+      %p1 = view.load %lds[%c1, %lr, %col] : view<4x16x16xf32> -> f32
+      %p2 = view.load %lds[%c2, %lr, %col] : view<4x16x16xf32> -> f32
+      %p3 = view.load %lds[%c3, %lr, %col] : view<4x16x16xf32> -> f32
+      %s0 = scalar.addf %p0, %p1 : f32
+      %s1 = scalar.addf %p2, %p3 : f32
+      %tot = scalar.addf %s0, %s1 : f32
+      %bf = scalar.fptrunc %tot : f32 to bf16
+      %lr_b = index.assume %lr [ge(%lr, 0), lt(%lr, %cap)] : index
+      view.store %bf, %ov[%lr_b, %col_g] : bf16, view<[%cap]x[%outputs]xbf16>
+    }
+  }
+  func.return
+}
+
+// 1-pass M<=16 raw GGML Q8_0 BF16-WMMA projection for DFlash2 (attn_k/v & general Q8_0 <=16 rows).
+kernel.def target(@dflash_wave32) @dflash_q8_wmma_m16(%live_rows: index, %output_width: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %threads = index.constant 128 : index
+  %outputs = index.assume %output_width [range(%output_width, 16, 262144), multiple_of(%output_width, 16)] : index
+  %groups = index.div %outputs, %c16 : index
+  %nz = index.cmp ugt, %live_rows, %c0 : index
+  %gx = scf.select %nz, %groups, %c0 : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %input_width: index, %output_width: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %input_width [range(%input_width, 256, 16384), multiple_of(%input_width, 256)] : index
+  %outputs = index.assume %output_width [range(%output_width, 16, 262144), multiple_of(%output_width, 16)] : index
+  %end = func.call @flash_next_token_count(%epoch, %cap) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %nz = index.cmp ugt, %end, %c0 : index
+  scf.if %nz {
+    %wg = kernel.workgroup.id<x> : index
+    %wave_r = kernel.subgroup.id : index
+    %wave = index.assume %wave_r [range(%wave_r, 0, 3)] : index
+    %lane_r = kernel.subgroup.lane.id : index
+    %lane = index.assume %lane_r [range(%lane_r, 0, 31)] : index
+    %o0 = index.constant 0 : offset
+    %false = scalar.constant false : i1
+    func.call @dflash_q8_wmma_m16_body(%cap, %inputs, %outputs, %end, %wg, %wave, %lane, %false, %o0, %input, %input, %weight, %output) : (index, index, index, index, index, index, index, i1, offset, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// Fused dflash_warm_gather + fc.weight (10240->2048) 1-pass M<=16 BF16-WMMA projection:
+// reads tapped features directly from %target_residual[%features_origin] via %tail_info[row,0],
+// eliminating %compact_feat & @dflash_warm_gather on all decode steps (tail_count <= 16)!
+kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m16(%live_rows: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  %nz = index.cmp ugt, %live_rows, %c0 : index
+  %gx = scf.select %nz, %c128, %c0 : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+} launch(%capacity_arg: index, %tail_epoch_arg: buffer, %tail_info_arg: buffer, %residual_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %tail_epoch, %tail_info, %residual, %weight, %output = buffer.assume.noalias %tail_epoch_arg, %tail_info_arg, %residual_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %packet_cap = config.get @qwen38.packet_capacity : index
+  %feat_origin = func.call pure @flash_next_dflash_features_origin(%packet_cap) : (index) -> (offset)
+  %end = func.call @flash_next_token_count(%tail_epoch, %cap) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %nz = index.cmp ugt, %end, %c0 : index
+  scf.if %nz {
+    %wg = kernel.workgroup.id<x> : index
+    %wave_r = kernel.subgroup.id : index
+    %wave = index.assume %wave_r [range(%wave_r, 0, 3)] : index
+    %lane_r = kernel.subgroup.lane.id : index
+    %lane = index.assume %lane_r [range(%lane_r, 0, 31)] : index
+    %d_feat = index.constant 10240 : index
+    %d_hid = index.constant 2048 : index
+    %true = scalar.constant true : i1
+    func.call @dflash_q8_wmma_m16_body(%cap, %d_feat, %d_hid, %end, %wg, %wave, %lane, %true, %feat_origin, %tail_info, %residual, %weight, %output) : (index, index, index, index, index, index, index, i1, offset, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
 // Helper command dispatching wide Q8 matrix (>= 128 rows), small Q8 matrix (17..127 rows),
-// or batched-8 Q8 dot (<= 16 rows). Compile-time erases dead WMMA launches when capacity <= 16 (or < 128)!
+// or 1-pass zero-dup 4-wave K-split WMMA (<= 16 rows). Compile-time erases dead launches!
 command.def public @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: index, %outputs: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
   %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %in_rem = index.rem %inputs, %c256 : index
+  %out_rem = index.rem %outputs, %c16 : index
+  %k_ok = index.cmp eq, %in_rem, %c0 : index
+  %n_ok = index.cmp eq, %out_rem, %c0 : index
+  %in_ge = index.cmp uge, %inputs, %c256 : index
+  %out_ge = index.cmp uge, %outputs, %c16 : index
+  %wm0 = scalar.andi %k_ok, %n_ok : i1
+  %wm1 = scalar.andi %in_ge, %out_ge : i1
+  %can_wmma_m16 = scalar.andi %wm0, %wm1 : i1
   %can_mat_rows = index.cmp ugt, %capacity, %c16 : index
   %can_mat_out = index.cmp uge, %outputs, %c64 : index
   %allow_mat = scalar.andi %can_mat_rows, %can_mat_out : i1
@@ -526,22 +719,41 @@ command.def public @dflash_project_q8(%live_rows: index, %capacity: index, %inpu
       %small_mat_rows = scf.select %use_mat, %not_wide_rows, %c0 : index
       %wide_mat_rows = scf.select %use_wide, %live_rows, %c0 : index
       %dot_rows = scf.select %use_mat, %c0, %live_rows : index
-      command.concurrent {
-        kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
-        kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
-        kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+      scf.if %can_wmma_m16 {
+        command.concurrent {
+          kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_q8_wmma_m16[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        }
+      } else {
+        command.concurrent {
+          kernel.launch @dflash_matrix_q8_wide[%wide_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        }
       }
     } else {
       %use_mat = index.cmp ugt, %live_rows, %c16 : index
       %small_mat_rows = scf.select %use_mat, %live_rows, %c0 : index
       %dot_rows = scf.select %use_mat, %c0, %live_rows : index
-      command.concurrent {
-        kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
-        kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+      scf.if %can_wmma_m16 {
+        command.concurrent {
+          kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_q8_wmma_m16[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        }
+      } else {
+        command.concurrent {
+          kernel.launch @dflash_matrix_q8[%small_mat_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+          kernel.launch @dflash_linear_q8[%dot_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+        }
       }
     }
   } else {
-    kernel.launch @dflash_linear_q8[%live_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    scf.if %can_wmma_m16 {
+      kernel.launch @dflash_q8_wmma_m16[%live_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @dflash_linear_q8[%live_rows, %outputs](%capacity, %inputs, %outputs, %epoch, %input, %weight, %output) : [index, index](index, index, index, buffer, buffer, buffer, buffer)
+    }
   }
   command.return
 }
@@ -808,6 +1020,87 @@ kernel.def target(@dflash_wave32) @dflash_conv(%max_rows: index) {
       %packed = vector.fptrunc %acc : vector<8xf32> to vector<8xbf16>
       vector.store %packed, %out_view[%tok, %ch] : vector<8xbf16>, view<[%capacity]x2048xbf16>
     }
+  }
+  kernel.return
+}
+
+// Fused DFlash2 branch-1 dynamic depthwise conv + F32 residual add + F32 RMSNorm -> BF16 (0.000-ULP!).
+// Writes the updated F32 residual back to %residual before RMSNorm so the next sublayer's residual
+// addition sees the exact F32 state, eliminating 10 launches, 10 global barriers, and 10 F32 re-reads!
+kernel.def target(@dflash_wave32) @dflash_conv_rmsnorm_f32(%max_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%max_rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %dyn_arg: buffer, %base_arg: buffer, %norm_w_arg: buffer, %residual_arg: buffer, %norm_out_arg: buffer) {
+  %epoch, %input, %dyn, %base, %norm_w, %residual, %norm_out = buffer.assume.noalias %epoch_arg, %input_arg, %dyn_arg, %base_arg, %norm_w_arg, %residual_arg, %norm_out_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %ch = index.mul %thread, %c8 : index
+  %group = index.div %thread, %c2 : index
+  %origin = index.constant 0 : offset
+  %ehdr = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %bs_w = view.load %ehdr[2] : view<3xi32> -> i32
+  %bs_v = index.cast %bs_w : i32 to index
+  %bsize = index.assume %bs_v [range(%bs_v, 8, 16)] : index
+  %in_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x2048xbf16>
+  %dyn_view = buffer.view %dyn[%origin] : buffer -> view<[%capacity]x2x2x128xbf16>
+  %base_view = buffer.view %base[%origin] : buffer -> view<2x2x2048xf32>
+  %w_view = buffer.view %norm_w[%origin] : buffer -> view<2048xf32>
+  %res_view = buffer.view %residual[%origin] : buffer -> view<[%capacity]x2048xf32>
+  %out_view = buffer.view %norm_out[%origin] : buffer -> view<[%capacity]x2048xbf16>
+  %b0 = vector.load %base_view[%c1, %c0, %ch] : view<2x2x2048xf32> -> vector<8xf32>
+  %b1 = vector.load %base_view[%c1, %c1, %ch] : view<2x2x2048xf32> -> vector<8xf32>
+  %wv = vector.load %w_view[%ch] : view<2048xf32> -> vector<8xf32>
+  %c0_f = scalar.constant 0.0 : f32
+  %inv_h = scalar.constant 0.00048828125 : f32
+  %eps = scalar.constant 9.9999999999999995e-07 : f32
+  scf.for %tok = [%first to %end step %workers] {
+    %rel = index.rem %tok, %bsize : index
+    %has_prev = index.cmp ne, %rel, %c0 : index
+    %x0_bf = vector.load %in_view[%tok, %ch] : view<[%capacity]x2048xbf16> -> vector<8xbf16>
+    %x0 = vector.extf %x0_bf : vector<8xbf16> to vector<8xf32>
+    %d0_bf = view.load %dyn_view[%tok, %c1, %c0, %group] : view<[%capacity]x2x2x128xbf16> -> bf16
+    %d0 = scalar.extf %d0_bf : bf16 to f32
+    %d0v = vector.splat %d0 : vector<8xf32>
+    %w0 = vector.addf %b0, %d0v : vector<8xf32>
+    %acc0 = vector.mulf %w0, %x0 : vector<8xf32>
+    %acc = scf.if %has_prev -> (vector<8xf32>) {
+      %prev_raw = index.sub %tok, %c1 : index
+      %prev = index.assume %prev_raw [range(%prev_raw, 0, 32767), lt(%prev_raw, %capacity)] : index
+      %x1_bf = vector.load %in_view[%prev, %ch] : view<[%capacity]x2048xbf16> -> vector<8xbf16>
+      %x1 = vector.extf %x1_bf : vector<8xbf16> to vector<8xf32>
+      %d1_bf = view.load %dyn_view[%tok, %c1, %c1, %group] : view<[%capacity]x2x2x128xbf16> -> bf16
+      %d1 = scalar.extf %d1_bf : bf16 to f32
+      %d1v = vector.splat %d1 : vector<8xf32>
+      %w1 = vector.addf %b1, %d1v : vector<8xf32>
+      %sum = vector.fmaf %w1, %x1, %acc0 : vector<8xf32>
+      scf.yield %sum : vector<8xf32>
+    } else {
+      scf.yield %acc0 : vector<8xf32>
+    }
+    %old = vector.load %res_view[%tok, %ch] : view<[%capacity]x2048xf32> -> vector<8xf32>
+    %vals = vector.addf %old, %acc : vector<8xf32>
+    vector.store %vals, %res_view[%tok, %ch] : vector<8xf32>, view<[%capacity]x2048xf32>
+    %sq = vector.mulf %vals, %vals : vector<8xf32>
+    %local = vector.reduce<addf> %sq, %c0_f : vector<8xf32>, f32
+    %sum_sq = kernel.workgroup.reduce<addf> %local : f32
+    %mean = scalar.mulf %sum_sq, %inv_h : f32
+    %var = scalar.addf %mean, %eps : f32
+    %inv = scalar.rsqrtf<afn> %var : f32
+    %inv_v = vector.splat %inv : vector<8xf32>
+    %normed = vector.mulf %vals, %inv_v : vector<8xf32>
+    %scaled = vector.mulf %normed, %wv : vector<8xf32>
+    %out_bf = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+    vector.store %out_bf, %out_view[%tok, %ch] : vector<8xbf16>, view<[%capacity]x2048xbf16>
   }
   kernel.return
 }

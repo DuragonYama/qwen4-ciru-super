@@ -885,6 +885,19 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       // Compact <=16-token, <=8-span decode warm recording for both native MTP and DFlash2:
       // shrinks transient scratch 1024x and compile-time erases 22 dead WMMA launches/step!
       %c8_wcap = scalar.constant 8 : i64
+      // Single-span DFlash2 proposal bucket (max_spans=1, max_blocks=16, max_masked=15):
+      // compile-time erases %init_owners host readback, 5x dead m64 SwiGLU & 2x dead m32 head
+      // launches, uses fused lookup_select_publish, and shrinks transient scratch 16x (~56->3.5 MB).
+      // Guarded strictly on span_count == 1 in @flash_next_phase_stages (c=2..16 untouched!).
+      scf.if %use_dflash {
+        %o4_pm1 = index.constant 4 : offset
+        %pm1_off = index.add %sb_origin, %o4_pm1 : offset
+        %pm1_slot = buffer.view %state[%pm1_off] : buffer -> view<1xi32>
+        %pm1_dfl = func.call @declare_stage(%proposal_root, %c1_i64, %c1_i64, %context, %pool, %proposal_vocab_src, %draft_source, %prop_sidecar, %prop_target_roots, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+        func.call @config_i64(%pm1_dfl, %draft_depth_key, %neural_depth) : (i32, buffer, i64)
+        func.call @config_i64(%pm1_dfl, %epoch_capacity_key, %packet_capacity) : (i32, buffer, i64)
+        view.store %pm1_dfl, %pm1_slot[0] : i32, view<1xi32>
+      }
       %c16_wcap = scalar.constant 16 : i64
       %wl4_tok = scalar.minui %tokens, %c16_wcap : i64
       %wl4_spn = scalar.minui %spans, %c8_wcap : i64

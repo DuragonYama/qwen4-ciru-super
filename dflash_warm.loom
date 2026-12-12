@@ -32,6 +32,8 @@ kernel.decl @dflash_warm_plan() launch(%accepted: buffer, %target_tokens: buffer
 
 kernel.decl @dflash_warm_gather(%tail_count: index) launch(%tail_epoch: buffer, %tail_info: buffer, %residual: buffer, %compact: buffer)
 
+kernel.decl @dflash_warm_fc_wmma_m16(%live_rows: index) launch(%capacity: index, %tail_epoch: buffer, %tail_info: buffer, %residual: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @dflash_rmsnorm_bf16(%max_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @dflash_ring_kv_store(%tail_count: index) launch(%layer: index, %tail_epoch: buffer, %tail_info: buffer, %k: buffer, %v: buffer, %k_norm: buffer, %carry: buffer)
@@ -70,20 +72,34 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
   %feat_bytes = index.scale %tokens, %feat_stride : index, offset -> offset
   %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
   %kv_bytes = index.scale %tokens, %kv_stride : index, offset -> offset
-  %compact_feat = buffer.alloca<global> align(256) %feat_bytes : buffer
   %fc_out = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %enc_normed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-  kernel.launch @dflash_warm_gather[%tail_count](%tail_epoch, %tail_info, %target_residual, %compact_feat) : [index](buffer, buffer, buffer, buffer)
   // 3. fc (10240 -> 2048) + enc.output_norm (encoder-only root %w_enc)
+  // For decode warm_le4 (tokens <= 16), compile-time erase %compact_feat & @dflash_warm_gather
+  // via direct tail_info[row,0] indexing inside 1-pass zero-dup 4-wave K-split WMMA!
   %w_fc = command.parameter %w_enc, "fc.weight" : view<2048x320x34xi8>
   %w_enc_norm = command.parameter %w_enc, "enc.output_norm.weight" : view<2048xf32>
   %d_feat = index.constant 10240 : index
   %d_hid = index.constant 2048 : index
   %d_kv = index.constant 256 : index
-  command.launch @dflash_project_q8[%tail_count, %tokens, %d_feat, %d_hid](%tail_epoch, %compact_feat, %w_fc, %fc_out) : [index, index, index, index](buffer, buffer, view<2048x320x34xi8>, buffer)
+  %c0 = index.constant 0 : index
+  %c16_fc = index.constant 16 : index
+  %can_mat_fc = index.cmp ugt, %tokens, %c16_fc : index
+  scf.if %can_mat_fc {
+    %use_mat_fc = index.cmp ugt, %tail_count, %c16_fc : index
+    %fc_gather_rows = scf.select %use_mat_fc, %tail_count, %c0 : index
+    %fc_fused_rows = scf.select %use_mat_fc, %c0, %tail_count : index
+    %compact_feat = buffer.alloca<global> align(256) %feat_bytes : buffer
+    kernel.launch @dflash_warm_gather[%fc_gather_rows](%tail_epoch, %tail_info, %target_residual, %compact_feat) : [index](buffer, buffer, buffer, buffer)
+    command.concurrent {
+      kernel.launch @dflash_warm_fc_wmma_m16[%fc_fused_rows](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+      command.launch @dflash_project_q8[%fc_gather_rows, %tokens, %d_feat, %d_hid](%tail_epoch, %compact_feat, %w_fc, %fc_out) : [index, index, index, index](buffer, buffer, view<2048x320x34xi8>, buffer)
+    }
+  } else {
+    kernel.launch @dflash_warm_fc_wmma_m16[%tail_count](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+  }
   kernel.launch @dflash_rmsnorm_bf16[%tail_count](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2048xf32>, buffer)
   // 4. All 5 draft layers run concurrently: shared read-only %enc_normed, disjoint scratch & %carry[layer] slices!
-  %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
