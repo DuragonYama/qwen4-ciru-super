@@ -1,190 +1,157 @@
-// Qwen3.8 vision query projection, online attention, and residual projection.
+// Qwen3.8 vision FlashAttention-2 online attention and pipelined residual output projection.
 //
-// attention consumes F32 residual [rows,1152], population statistics [rows,2],
-// F32 affine vectors [1152], original half QKV weights [3456,1152], and F32
-// bias [3456]. Patch extents are even values in 2..256 in the trained 2x2
-// merge-block order. Cohort 0..3 selects four 72-channel heads. K [rows,288]
-// and transposed V [288,rows] begin at cohort_offset bytes in their buffers;
-// the caller supplies their completed publication. Output is the cohort's
-// disjoint 288-column slice of a complete half context [rows,1152]. first_row
-// selects the segment origin in stacked residual, statistics, and context
-// storage. Rotary coordinates and softmax remain local to that segment.
+// attention consumes pre-projected, rotated cohort-packed Q, K, and row-major V
+// [rows, 288] starting at cohort_offset bytes in their respective buffers, and
+// publishes the cohort's disjoint 288-column slice of [rows, 1152] context.
 //
-// One 128-thread wave32 group owns sixteen queries and four heads. Query
-// projection uses 32-column resident panels; online softmax streams sixteen
-// keys at a time without a global score matrix. Maxima, sums, rescaling, and
-// accumulation are F32. Native half probabilities feed the value products.
-// A 2304-byte allocation holds padded input/probability rows (40/72 elements).
-// The 18432-byte cyclic weight panel becomes F32 query storage, then padded
-// half query rows of 296 elements. Each row is read before compact stores may
-// reuse its F32 bytes; barriers preserve that shared-storage lifetime.
+// Each 256-thread (8-wave) workgroup owns 128 queries (8 waves x 16) on ONE head
+// (72 channels), holding Q permanently in registers and cooperatively staging
+// 64-key K and transposed V tiles into 20.4 KiB LDS (<= 32 KiB -> 2+ WGs/CU).
+// Computing S^T = K * Q^T puts 8 keys for one query in each lane, so online
+// F32 softmax + P^T packing runs 100% in registers via 1-cycle v_permlanex16
+// (subgroup.shuffle<xor> 16) with ZERO probability LDS and ZERO probability
+// barriers, followed directly by O^T = V^T * P^T and coalesced vector<8xi16>
+// context publication via aliased epilogue LDS.
 //
-// attention_output consumes the completed half context, half [1152,1152]
-// weight, F32 [1152] bias, and F32 residual. It writes a distinct F32 residual
-// [rows,1152]. Each 256-thread group reuses a 64-row by 128-output tile, with
-// padded 64x72 input storage and a cyclic 128x64 weight panel. Composition
-// owns the context and residual lifetimes; both algorithms allocate only LDS.
-// All buffer arguments of each invocation are disjoint. Precision and shape
-// are compile-known facts supplied by a leaf. No checkpoint conversion or
-// runtime half-type dispatch is required.
-
-func.decl @qwen38_vision_round_scalar(%bf16: i1, %value: f32) -> (i16)
-
-func.decl @qwen38_vision_round_packet(%bf16: i1, %values: vector<4xf32>) -> (vector<4xi16>)
+// attention_output uses 24 KiB LDS (64x64 XOR input + 128x64 cyclic weight ->
+// 2 WGs/CU) with 2-stage software pipelining (pipeline(%c2)).
 
 func.decl @qwen38_vision_round_fragment(%bf16: i1, %values: vector<8xf32>) -> (vector<8xi16>)
 
-func.decl @qwen38_vision_load_input(%bf16: i1, %rows: index, %columns: index, %input: buffer, %row: index, %column: index) -> (vector<16xi16>)
-
-func.decl @qwen38_vision_store_result(%bf16: i1, %rows: index, %columns: index, %output: buffer, %row: index, %column: index, %values: vector<8xf32>)
-
 func.decl @qwen38_vision_product(%bf16: i1, %left: vector<16xi16>, %right: vector<16xi16>, %accumulator: vector<8xf32>) -> (vector<8xf32>)
+
+func.decl @qwen38_vision_panel_input_store(%stage: buffer, %row: index, %column: index, %values: vector<4xi16>)
+
+func.decl @qwen38_vision_panel_input_fragment(%stage: buffer, %block_row: index, %lane_row: index, %column: index) -> (vector<16xi16>)
 
 func.decl @qwen38_vision_panel_weight_fragment(%stage_rows: index, %stage: buffer, %row: index, %fragment_column: index) -> (vector<16xi16>)
 
-// Loads one transposed value tile without requiring padded global storage.
-// Every full tile remains one vector load; only the final partial tile takes
-// the scalar path.
-func.def inline @qwen38_vision_value_tile(%value: buffer, %cohort_offset: offset, %rows: index, %channel: index, %key_origin: index) -> (vector<16xi16>) {
-  %origin = index.constant 0 : offset
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c16 = index.constant 16 : index
-  %padding_values = vector.splati 0 : vector<16xi16>
-  %value_global = buffer.assume.memory_space<global> %value : buffer
-  %value_view = buffer.view %value_global[%cohort_offset] : buffer -> view<288x[%rows]xi16>
-  %key_end = index.add %key_origin, %c16 : index
-  %full = index.cmp ule, %key_end, %rows : index
-  %values = scf.if %full -> (vector<16xi16>) {
-    %loaded = vector.load %value_view[%channel, %key_origin] : view<288x[%rows]xi16> -> vector<16xi16>
-    scf.yield %loaded : vector<16xi16>
+// Register-resident online F32 softmax + P^T fragment packing for one 16-key
+// sub-tile of S^T = K * Q^T (lane holds 8 even or 8 odd keys for query lane%16).
+// Uses subgroup.shuffle<xor> 16 (v_permlanex16) -> 0 LDS, 0 workgroup barriers.
+func.def inline @qwen38_vision_fa2_softmax(%bf16: i1, %scores: vector<8xf32>, %valid_mask: vector<8xi1>, %is_partial: i1, %is_odd_parity: i1, %cur_m: f32, %cur_l: f32) -> (f32, f32, f32, vector<16xi16>) {
+  %c16_32 = scalar.constant 16 : i32
+  %c32_32 = scalar.constant 32 : i32
+  %scale = scalar.constant 0.11785113019775793 : f32
+  %neg_large = scalar.constant -1.0e30 : f32
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %neg_v = vector.splat %neg_large : vector<8xf32>
+  %sc_v = vector.splat %scale : vector<8xf32>
+
+  %scaled0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %scores, %sc_v : vector<8xf32>
+  %scaled = scf.if %is_partial -> (vector<8xf32>) {
+    %masked = vector.select %valid_mask, %scaled0, %neg_v : vector<8xf32>
+    scf.yield %masked : vector<8xf32>
   } else {
-    %loaded = scf.for %element = [%c0 to %c16 step %c1](%current = %padding_values : vector<16xi16>) -> (vector<16xi16>) unroll {
-      %row = index.add %key_origin, %element : index
-      %valid = index.cmp ult, %row, %rows : index
-      %next = scf.if %valid -> (vector<16xi16>) {
-        %scalar = view.load %value_view[%channel, %row] : view<288x[%rows]xi16> -> i16
-        %inserted = vector.insert %scalar into %current[%element] : i16, vector<16xi16>
-        scf.yield %inserted : vector<16xi16>
-      } else {
-        scf.yield %current : vector<16xi16>
-      }
-      scf.yield %next : vector<16xi16>
-    }
-    scf.yield %loaded : vector<16xi16>
+    scf.yield %scaled0 : vector<8xf32>
   }
-  func.return %values : vector<16xi16>
-}
 
-// Reconstructs one logical 16-value fragment from a densely stored cyclic-row
-// weight stage. The two eight-value reads preserve the bank geometry selected
-// by the cyclic-row K/V publication layout.
-func.def inline @qwen38_vision_swizzled_weight_fragment(%stage: buffer, %row: index, %fragment_column: index) -> (vector<16xi16>) {
-  %origin = index.constant 0 : offset
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c32 = index.constant 32 : index
-  %stage_local = buffer.assume.memory_space<workgroup> %stage : buffer
-  %stage_view = buffer.view %stage_local[%origin] : buffer -> view<288x32xi16>
-  %row_lane = index.rem %row, %c4 : index
-  %rotation = index.mul %row_lane, %c8 : index
-  %low_column0 = index.add %fragment_column, %rotation : index
-  %low_column_raw = index.rem %low_column0, %c32 : index
-  %low_column = index.assume %low_column_raw [range(%low_column_raw, 0, 24), multiple_of(%low_column_raw, 8)] : index
-  %logical_high_column = index.add %fragment_column, %c8 : index
-  %high_column0 = index.add %logical_high_column, %rotation : index
-  %high_column_raw = index.rem %high_column0, %c32 : index
-  %high_column = index.assume %high_column_raw [range(%high_column_raw, 0, 24), multiple_of(%high_column_raw, 8)] : index
-  %low = vector.load %stage_view[%row, %low_column] : view<288x32xi16> -> vector<8xi16>
-  %high = vector.load %stage_view[%row, %high_column] : view<288x32xi16> -> vector<8xi16>
-  %values = vector.concat<0> %low, %high : vector<8xi16>, vector<8xi16> -> vector<16xi16>
-  func.return %values : vector<16xi16>
-}
+  %s0 = vector.extract %scaled[0] : vector<8xf32> -> f32
+  %s1 = vector.extract %scaled[1] : vector<8xf32> -> f32
+  %s2 = vector.extract %scaled[2] : vector<8xf32> -> f32
+  %s3 = vector.extract %scaled[3] : vector<8xf32> -> f32
+  %s4 = vector.extract %scaled[4] : vector<8xf32> -> f32
+  %s5 = vector.extract %scaled[5] : vector<8xf32> -> f32
+  %s6 = vector.extract %scaled[6] : vector<8xf32> -> f32
+  %s7 = vector.extract %scaled[7] : vector<8xf32> -> f32
+  %m01 = scalar.maxnumf %s0, %s1 : f32
+  %m23 = scalar.maxnumf %s2, %s3 : f32
+  %m45 = scalar.maxnumf %s4, %s5 : f32
+  %m67 = scalar.maxnumf %s6, %s7 : f32
+  %m03 = scalar.maxnumf %m01, %m23 : f32
+  %m47 = scalar.maxnumf %m45, %m67 : f32
+  %m_loc = scalar.maxnumf %m03, %m47 : f32
+  %m_peer, %_u0 = kernel.subgroup.shuffle<xor> %m_loc, %c16_32, %c32_32 : f32, i32, i32
+  %m_blk = scalar.maxnumf %m_loc, %m_peer : f32
+  %new_m = scalar.maxnumf %cur_m, %m_blk : f32
 
-// Rotates one logical NEOX pair from the F32 query tile and returns its half
-// destination values. The caller sequences rows so compact in-place stores
-// never overwrite an unread F32 row.
-func.def inline @qwen38_vision_rotate_query_pair(%bf16: i1, %query: buffer, %patch_width: index, %local_row: index, %row: index, %pair: index, %left_column: index, %right_column: index) -> (i16, i16) {
-  %origin = index.constant 0 : offset
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c18 = index.constant 18 : index
-  %query_local = buffer.assume.memory_space<workgroup> %query : buffer
-  %query_view = buffer.view %query_local[%origin] : buffer -> view<16x288xf32>
-  %left = view.load %query_view[%local_row, %left_column] : view<16x288xf32> -> f32
-  %right = view.load %query_view[%local_row, %right_column] : view<16x288xf32> -> f32
-  %uses_y = index.cmp ult, %pair, %c18 : index
-  %axis_pair = scf.if %uses_y -> (index) {
-    scf.yield %pair : index
+  %nm_v = vector.splat %new_m : vector<8xf32>
+  %diff = vector.subf<reassoc|nnan|ninf|nsz> %scaled, %nm_v : vector<8xf32>
+  %p_raw = vector.expf<afn> %diff : vector<8xf32>
+  %p = scf.if %is_partial -> (vector<8xf32>) {
+    %pm = vector.select %valid_mask, %p_raw, %z8 : vector<8xf32>
+    scf.yield %pm : vector<8xf32>
   } else {
-    %x_pair = index.sub %pair, %c18 : index
-    scf.yield %x_pair : index
+    scf.yield %p_raw : vector<8xf32>
   }
-  %axis_pair_i32 = index.cast %axis_pair : index to i32
-  %axis_pair_f32 = scalar.uitofp %axis_pair_i32 : i32 to f32
-  %log_step = scalar.constant -0.51168557622089905 : f32
-  %log_frequency = scalar.mulf %axis_pair_f32, %log_step : f32
-  %frequency = scalar.expf<afn> %log_frequency : f32
-  %block_width = index.div %patch_width, %c2 : index
-  %merge_block = index.div %row, %c4 : index
-  %within_block = index.rem %row, %c4 : index
-  %block_y = index.div %merge_block, %block_width : index
-  %block_x = index.rem %merge_block, %block_width : index
-  %delta_y = index.div %within_block, %c2 : index
-  %delta_x = index.rem %within_block, %c2 : index
-  %patch_y = index.madd %block_y, %c2, %delta_y : index
-  %patch_x = index.madd %block_x, %c2, %delta_x : index
-  %coordinate = scf.select %uses_y, %patch_y, %patch_x : index
-  %coordinate_i32 = index.cast %coordinate : index to i32
-  %coordinate_f32 = scalar.uitofp %coordinate_i32 : i32 to f32
-  %angle = scalar.mulf %coordinate_f32, %frequency : f32
-  %sine = scalar.sinf<afn> %angle : f32
-  %cosine = scalar.cosf<afn> %angle : f32
-  %left_cosine = scalar.mulf %left, %cosine : f32
-  %right_sine = scalar.mulf %right, %sine : f32
-  %left_sine = scalar.mulf %left, %sine : f32
-  %right_cosine = scalar.mulf %right, %cosine : f32
-  %rotated_left0 = scalar.subf %left_cosine, %right_sine : f32
-  %rotated_right0 = scalar.addf %left_sine, %right_cosine : f32
-  %rotated_left = func.call @qwen38_vision_round_scalar(%bf16, %rotated_left0) : (i1, f32) -> (i16)
-  %rotated_right = func.call @qwen38_vision_round_scalar(%bf16, %rotated_right0) : (i1, f32) -> (i16)
-  func.return %rotated_left, %rotated_right : i16, i16
+
+  %p0 = vector.extract %p[0] : vector<8xf32> -> f32
+  %p1 = vector.extract %p[1] : vector<8xf32> -> f32
+  %p2 = vector.extract %p[2] : vector<8xf32> -> f32
+  %p3 = vector.extract %p[3] : vector<8xf32> -> f32
+  %p4 = vector.extract %p[4] : vector<8xf32> -> f32
+  %p5 = vector.extract %p[5] : vector<8xf32> -> f32
+  %p6 = vector.extract %p[6] : vector<8xf32> -> f32
+  %p7 = vector.extract %p[7] : vector<8xf32> -> f32
+  %r01 = scalar.addf %p0, %p1 : f32
+  %r23 = scalar.addf %p2, %p3 : f32
+  %r45 = scalar.addf %p4, %p5 : f32
+  %r67 = scalar.addf %p6, %p7 : f32
+  %r03 = scalar.addf %r01, %r23 : f32
+  %r47 = scalar.addf %r45, %r67 : f32
+  %s_loc = scalar.addf %r03, %r47 : f32
+  %s_peer, %_u1 = kernel.subgroup.shuffle<xor> %s_loc, %c16_32, %c32_32 : f32, i32, i32
+  %s_blk = scalar.addf %s_loc, %s_peer : f32
+
+  %md = scalar.subf<reassoc|nnan|ninf|nsz> %cur_m, %new_m : f32
+  %alpha = scalar.expf<afn> %md : f32
+  %sl = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %cur_l, %alpha : f32
+  %new_l = scalar.addf<reassoc|nnan|ninf|nsz> %sl, %s_blk : f32
+
+  // Pack 16-key probability vector [k0..k15] identically in both even & odd lanes
+  %p_self_h = func.call @qwen38_vision_round_fragment(%bf16, %p) : (i1, vector<8xf32>) -> (vector<8xi16>)
+  %p_w = vector.bitcast %p_self_h : vector<8xi16> to vector<4xi32>
+  %w0 = vector.extract %p_w[0] : vector<4xi32> -> i32
+  %w1 = vector.extract %p_w[1] : vector<4xi32> -> i32
+  %w2 = vector.extract %p_w[2] : vector<4xi32> -> i32
+  %w3 = vector.extract %p_w[3] : vector<4xi32> -> i32
+  %o0, %_s0 = kernel.subgroup.shuffle<xor> %w0, %c16_32, %c32_32 : i32, i32, i32
+  %o1, %_s1 = kernel.subgroup.shuffle<xor> %w1, %c16_32, %c32_32 : i32, i32, i32
+  %o2, %_s2 = kernel.subgroup.shuffle<xor> %w2, %c16_32, %c32_32 : i32, i32, i32
+  %o3, %_s3 = kernel.subgroup.shuffle<xor> %w3, %c16_32, %c32_32 : i32, i32, i32
+  %peer_w = vector.from_elements %o0, %o1, %o2, %o3 : vector<4xi32>
+  %p_peer_h = vector.bitcast %peer_w : vector<4xi32> to vector<8xi16>
+  %p_ev = scf.select %is_odd_parity, %p_peer_h, %p_self_h : vector<8xi16>
+  %p_od = scf.select %is_odd_parity, %p_self_h, %p_peer_h : vector<8xi16>
+  %p_rhs = vector.interleave<0> %p_ev, %p_od : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+  func.return %new_m, %new_l, %alpha, %p_rhs : f32, f32, f32, vector<16xi16>
 }
 
-template.decl @qwen38.vision.attention(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer, %output: buffer)
+template.decl @qwen38.vision.attention(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %query: buffer, %key: buffer, %value: buffer, %output: buffer)
 
 template.decl @qwen38.vision.attention_output(%rows_value: index, %bf16: i1, %context: buffer, %weight: buffer, %bias: buffer, %residual: buffer, %output: buffer)
 
-template.def<@qwen38.vision.attention> device @qwen38_vision_attention_body(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer, %output: buffer) {
+template.def<@qwen38.vision.attention> device @qwen38_vision_attention_body(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %query: buffer, %key: buffer, %value: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
   %c8 = index.constant 8 : index
-  %c15 = index.constant 15 : index
+  %c9 = index.constant 9 : index
   %c16 = index.constant 16 : index
+  %c18 = index.constant 18 : index
   %c32 = index.constant 32 : index
   %c36 = index.constant 36 : index
-  %c40 = index.constant 40 : index
   %c48 = index.constant 48 : index
+  %c54 = index.constant 54 : index
   %c64 = index.constant 64 : index
   %c72 = index.constant 72 : index
   %c128 = index.constant 128 : index
-  %c144 = index.constant 144 : index
-  %c18 = index.constant 18 : index
+  %c256 = index.constant 256 : index
   %c288 = index.constant 288 : index
+  %c576 = index.constant 576 : index
   %c1152 = index.constant 1152 : index
-  %negative_large = scalar.constant -1000000000.0 : f32
-  %attention_scale = scalar.constant 0.11785113019775793 : f32
+  %neg_large = scalar.constant -1.0e30 : f32
   %c0_f32 = scalar.constant 0.0 : f32
-  %c0_i16 = scalar.constant 0 : i16
-  %c0_i16x4 = vector.splati 0 : vector<4xi16>
+  %c1_f32 = scalar.constant 1.0 : f32
   %c0_i16x8 = vector.splati 0 : vector<8xi16>
   %c0_i16x16 = vector.splati 0 : vector<16xi16>
   %c0_f32x8 = vector.splatf 0.0 : vector<8xf32>
-  %negative_vector = vector.splat %negative_large : vector<8xf32>
-  %scale_vector = vector.splat %attention_scale : vector<8xf32>
+  %true_i1 = scalar.constant true : i1
+  %all_true = vector.splat %true_i1 : vector<8xi1>
 
   %patch_height = index.assume %patch_height_value [range(%patch_height_value, 2, 400), multiple_of(%patch_height_value, 2)] : index
   %patch_width = index.assume %patch_width_value [range(%patch_width_value, 2, 400), multiple_of(%patch_width_value, 2)] : index
@@ -192,362 +159,233 @@ template.def<@qwen38.vision.attention> device @qwen38_vision_attention_body(%pat
   %rows = index.assume %rows0 [range(%rows0, 4, 65536), multiple_of(%rows0, 4)] : index
 
   %query_tile = kernel.workgroup.id<x> : index
-  %query_origin = index.mul %query_tile, %c16 : index
+  %head_in_cohort = kernel.workgroup.id<y> : index
+  %query_origin = index.mul %query_tile, %c128 : index
   %workitem = kernel.workitem.id<x> : index
   %subgroup0 = kernel.subgroup.id : index
-  %subgroup = index.assume %subgroup0 [range(%subgroup0, 0, 3)] : index
+  %subgroup = index.assume %subgroup0 [range(%subgroup0, 0, 7)] : index
   %lane = kernel.subgroup.lane.id : index
   %lane_column = index.rem %lane, %c16 : index
   %lane_row_parity = index.div %lane, %c16 : index
-  %head_base = index.mul %subgroup, %c72 : index
-  %probability_column = index.mul %subgroup, %c16 : index
-  %cohort_output_base = index.mul %cohort, %c288 : index
+  %is_odd_parity = index.cmp ne, %lane_row_parity, %c0 : index
 
-  %residual_noalias, %statistics_noalias, %layernorm_weight_noalias, %layernorm_bias_noalias, %qkv_weight_noalias, %qkv_bias_noalias, %key_noalias, %value_noalias, %output_noalias = buffer.assume.noalias %residual, %statistics, %layernorm_weight, %layernorm_bias, %qkv_weight, %qkv_bias, %key, %value, %output : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
-  %residual_global = buffer.assume.memory_space<global> %residual_noalias : buffer
-  %statistics_global = buffer.assume.memory_space<global> %statistics_noalias : buffer
-  %layernorm_weight_global = buffer.assume.memory_space<global> %layernorm_weight_noalias : buffer
-  %layernorm_bias_global = buffer.assume.memory_space<global> %layernorm_bias_noalias : buffer
-  %qkv_weight_global = buffer.assume.memory_space<global> %qkv_weight_noalias : buffer
-  %qkv_bias_global = buffer.assume.memory_space<global> %qkv_bias_noalias : buffer
+  %head_base = index.mul %head_in_cohort, %c72 : index
+  %cohort_output_base = index.mul %cohort, %c288 : index
+  %global_head_base = index.add %cohort_output_base, %head_base : index
+  %wave_q_base = index.mul %subgroup, %c16 : index
+  %wave_q_origin = index.add %query_origin, %wave_q_base : index
+  %q_row = index.add %wave_q_origin, %lane_column : index
+  %q_valid = index.cmp ult, %q_row, %rows : index
+
+  %query_noalias, %key_noalias, %value_noalias, %output_noalias = buffer.assume.noalias %query, %key, %value, %output : buffer, buffer, buffer, buffer
+  %query_global = buffer.assume.memory_space<global> %query_noalias : buffer
   %key_global = buffer.assume.memory_space<global> %key_noalias : buffer
+  %value_global = buffer.assume.memory_space<global> %value_noalias : buffer
   %output_global = buffer.assume.memory_space<global> %output_noalias : buffer
-  // The softmax covers only this pair. Linear operators consume the flat
-  // storage across pairs after every segment has published its context rows.
-  %residual_stride = index.constant 4608 : offset
-  %statistics_stride = index.constant 8 : offset
+
   %context_stride = index.constant 2304 : offset
-  %residual_offset = index.scale %first_row, %residual_stride : index, offset -> offset
-  %statistics_offset = index.scale %first_row, %statistics_stride : index, offset -> offset
   %context_offset = index.scale %first_row, %context_stride : index, offset -> offset
-  %residual_view = buffer.view %residual_global[%residual_offset] : buffer -> view<[%rows]x1152xf32>
-  %statistics_view = buffer.view %statistics_global[%statistics_offset] : buffer -> view<[%rows]x2xf32>
-  %layernorm_weight_view = buffer.view %layernorm_weight_global[%origin] : buffer -> view<1152xf32>
-  %layernorm_bias_view = buffer.view %layernorm_bias_global[%origin] : buffer -> view<1152xf32>
-  %qkv_weight_view = buffer.view %qkv_weight_global[%origin] : buffer -> view<3456x1152xi16>
-  %qkv_bias_view = buffer.view %qkv_bias_global[%origin] : buffer -> view<3456xf32>
+  %query_view = buffer.view %query_global[%cohort_offset] : buffer -> view<[%rows]x288xi16>
   %key_view = buffer.view %key_global[%cohort_offset] : buffer -> view<[%rows]x288xi16>
+  %value_view = buffer.view %value_global[%cohort_offset] : buffer -> view<[%rows]x288xi16>
   %context_view = buffer.view %output_global[%context_offset] : buffer -> view<[%rows]x1152xi16>
 
-  %input_stage_bytes = index.constant 2304 : offset
-  %weight_stage_bytes = index.constant 18432 : offset
-  %input_stage = buffer.alloca<workgroup> align(16) %input_stage_bytes : buffer
-  %weight_stage = buffer.alloca<workgroup> align(16) %weight_stage_bytes : buffer
-  %input_stage_view = buffer.view %input_stage[%origin] : buffer -> view<16x40xi16>
-  %weight_stage_view = buffer.view %weight_stage[%origin] : buffer -> view<288x32xi16>
-  %query_f32_view = buffer.view %weight_stage[%origin] : buffer -> view<16x288xf32>
-  %query_half_view = buffer.view %weight_stage[%origin] : buffer -> view<16x296xi16>
+  // Load this wave's 16 rotated queries once into registers (5 x 16xi16 = 40 VGPRs)
+  %h_ch0 = index.add %head_base, %c0 : index
+  %h_ch1 = index.add %head_base, %c16 : index
+  %h_ch2 = index.add %head_base, %c32 : index
+  %h_ch3 = index.add %head_base, %c48 : index
+  %h_ch4 = index.add %head_base, %c64 : index
+  %q0, %q1, %q2, %q3, %q4 = scf.if %q_valid -> (vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>) {
+    %lq0 = vector.load %query_view[%q_row, %h_ch0] : view<[%rows]x288xi16> -> vector<16xi16>
+    %lq1 = vector.load %query_view[%q_row, %h_ch1] : view<[%rows]x288xi16> -> vector<16xi16>
+    %lq2 = vector.load %query_view[%q_row, %h_ch2] : view<[%rows]x288xi16> -> vector<16xi16>
+    %lq3 = vector.load %query_view[%q_row, %h_ch3] : view<[%rows]x288xi16> -> vector<16xi16>
+    %lq4_lo = vector.load %query_view[%q_row, %h_ch4] : view<[%rows]x288xi16> -> vector<8xi16>
+    %lq4 = vector.concat<0> %lq4_lo, %c0_i16x8 : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+    scf.yield %lq0, %lq1, %lq2, %lq3, %lq4 : vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>
+  } else {
+    scf.yield %c0_i16x16, %c0_i16x16, %c0_i16x16, %c0_i16x16, %c0_i16x16 : vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>, vector<16xi16>
+  }
+
+  // Single 20,880 B shared LDS allocation (<= 32 KiB -> 2+ WGs/CU):
+  //   During K-loop: K_lds [64, 72] (9,216 B @ 0, stride 36 dw -> 0 read bank conflicts)
+  //                + V_lds [81, 72] (11,664 B @ 9216, padded 9 rows/8 ch -> 0 read conflicts, ~1-way write)
+  //   During epilogue: out_lds [128, 72] (18,432 B @ 0) for coalesced vector<8xi16> stores
+  %shared_bytes = index.constant 20880 : offset
+  %v_lds_offset = index.constant 9216 : offset
+  %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+  %k_lds = buffer.view %shared[%origin] : buffer -> view<64x72xi16>
+  %v_lds = buffer.view %shared[%v_lds_offset] : buffer -> view<81x72xi16>
+  %out_lds = buffer.view %shared[%origin] : buffer -> view<128x72xi16>
+
+  %v_lane_blk = index.div %lane_column, %c8 : index
+  %v_lane_padded = index.add %lane_column, %v_lane_blk : index
+  %v_ch0 = index.add %c0, %v_lane_padded : index
+  %v_ch1 = index.add %c18, %v_lane_padded : index
+  %v_ch2 = index.add %c36, %v_lane_padded : index
+  %v_ch3 = index.add %c54, %v_lane_padded : index
+  %v_tail_valid = index.cmp ult, %lane_column, %c8 : index
+  %v_tail_safe = scf.select %v_tail_valid, %lane_column, %c0 : index
+  %v_ch4 = index.add %c72, %v_tail_safe : index
 
   %initial = vector.fragment<init> %c0_f32x8 shape [%c16, %c16] : vector<8xf32>
-  %query_acc0, %query_acc1, %query_acc2, %query_acc3, %query_acc4 = scf.for %column_ordinal = [%c0 to %c1152 step %c32](%current0 = %initial : vector<8xf32>, %current1 = %initial : vector<8xf32>, %current2 = %initial : vector<8xf32>, %current3 = %initial : vector<8xf32>, %current4 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-    scf.for %weight_round = [%c0 to %c18 step %c1] unroll schedule(linear) {
-      %packet = index.madd %weight_round, %c128, %workitem : index
-      %weight_row = index.div %packet, %c8 : index
-      %weight_packet = index.rem %packet, %c8 : index
-      %weight_column = index.mul %weight_packet, %c4 : index
-      %global_column0 = index.add %column_ordinal, %weight_column : index
-      %global_column = index.assume %global_column0 [range(%global_column0, 0, 1148), multiple_of(%global_column0, 4)] : index
-      %global_weight_row = index.add %cohort_output_base, %weight_row : index
-      %weights = vector.load %qkv_weight_view[%global_weight_row, %global_column] : view<3456x1152xi16> -> vector<4xi16>
-      %stage_lane = index.rem %weight_row, %c4 : index
-      %rotation = index.mul %stage_lane, %c8 : index
-      %physical_column0 = index.add %weight_column, %rotation : index
-      %physical_column_raw = index.rem %physical_column0, %c32 : index
-      %physical_column = index.assume %physical_column_raw [range(%physical_column_raw, 0, 28), multiple_of(%physical_column_raw, 4)] : index
-      vector.store %weights, %weight_stage_view[%weight_row, %physical_column] : vector<4xi16>, view<288x32xi16>
-    }
-    scf.for %input_round = [%c0 to %c1 step %c1] unroll {
-      %packet = index.madd %input_round, %c128, %workitem : index
-      %stage_row = index.div %packet, %c8 : index
-      %stage_packet = index.rem %packet, %c8 : index
-      %stage_column = index.mul %stage_packet, %c4 : index
-      %input_row = index.add %query_origin, %stage_row : index
-      %input_valid = index.cmp ult, %input_row, %rows : index
-      %rounded = scf.if %input_valid -> (vector<4xi16>) {
-        %mean = view.load %statistics_view[%input_row, %c0] : view<[%rows]x2xf32> -> f32
-        %inverse = view.load %statistics_view[%input_row, %c1] : view<[%rows]x2xf32> -> f32
-        %input_column0 = index.add %column_ordinal, %stage_column : index
-        %input_column = index.assume %input_column0 [range(%input_column0, 0, 1148), multiple_of(%input_column0, 4)] : index
-        %values = vector.load %residual_view[%input_row, %input_column] : view<[%rows]x1152xf32> -> vector<4xf32>
-        %scales = vector.load %layernorm_weight_view[%input_column] : view<1152xf32> -> vector<4xf32>
-        %shifts = vector.load %layernorm_bias_view[%input_column] : view<1152xf32> -> vector<4xf32>
-        %mean_vector = vector.splat %mean : vector<4xf32>
-        %inverse_vector = vector.splat %inverse : vector<4xf32>
-        %centered = vector.subf %values, %mean_vector : vector<4xf32>
-        %normalized = vector.mulf %centered, %inverse_vector : vector<4xf32>
-        %scaled = vector.mulf %normalized, %scales : vector<4xf32>
-        %shifted = vector.addf %scaled, %shifts : vector<4xf32>
-        %values_i16 = func.call @qwen38_vision_round_packet(%bf16, %shifted) : (i1, vector<4xf32>) -> (vector<4xi16>)
-        scf.yield %values_i16 : vector<4xi16>
-      } else {
-        scf.yield %c0_i16x4 : vector<4xi16>
-      }
-      vector.store %rounded, %input_stage_view[%stage_row, %stage_column] : vector<4xi16>, view<16x40xi16>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    %next0, %next1, %next2, %next3, %next4 = scf.for %weight_fragment = [%c0 to %c2 step %c1](%fragment0 = %current0 : vector<8xf32>, %fragment1 = %current1 : vector<8xf32>, %fragment2 = %current2 : vector<8xf32>, %fragment3 = %current3 : vector<8xf32>, %fragment4 = %current4 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-      %fragment_column = index.mul %weight_fragment, %c16 : index
-      %lhs = func.call @qwen38_vision_load_input(%bf16, %c16, %c40, %input_stage, %c0, %fragment_column) : (i1, index, index, buffer, index, index) -> (vector<16xi16>)
-      %weight_row00 = index.add %head_base, %lane_column : index
-      %weight_row0 = index.add %c0, %weight_row00 : index
-      %weight_row1 = index.add %c16, %weight_row00 : index
-      %weight_row2 = index.add %c32, %weight_row00 : index
-      %weight_row3 = index.add %c48, %weight_row00 : index
-      %weight_row4 = index.add %c64, %weight_row00 : index
-      %weights0 = func.call @qwen38_vision_swizzled_weight_fragment(%weight_stage, %weight_row0, %fragment_column) : (buffer, index, index) -> (vector<16xi16>)
-      %weights1 = func.call @qwen38_vision_swizzled_weight_fragment(%weight_stage, %weight_row1, %fragment_column) : (buffer, index, index) -> (vector<16xi16>)
-      %weights2 = func.call @qwen38_vision_swizzled_weight_fragment(%weight_stage, %weight_row2, %fragment_column) : (buffer, index, index) -> (vector<16xi16>)
-      %weights3 = func.call @qwen38_vision_swizzled_weight_fragment(%weight_stage, %weight_row3, %fragment_column) : (buffer, index, index) -> (vector<16xi16>)
-      %tail_valid = index.cmp ult, %lane_column, %c8 : index
-      %weights4 = scf.if %tail_valid -> (vector<16xi16>) {
-        %loaded = func.call @qwen38_vision_swizzled_weight_fragment(%weight_stage, %weight_row4, %fragment_column) : (buffer, index, index) -> (vector<16xi16>)
-        scf.yield %loaded : vector<16xi16>
-      } else {
-        scf.yield %c0_i16x16 : vector<16xi16>
-      }
-
-      %updated0 = func.call @qwen38_vision_product(%bf16, %lhs, %weights0, %fragment0) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %updated1 = func.call @qwen38_vision_product(%bf16, %lhs, %weights1, %fragment1) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %updated2 = func.call @qwen38_vision_product(%bf16, %lhs, %weights2, %fragment2) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %updated3 = func.call @qwen38_vision_product(%bf16, %lhs, %weights3, %fragment3) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %updated4 = func.call @qwen38_vision_product(%bf16, %lhs, %weights4, %fragment4) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      scf.yield %updated0, %updated1, %updated2, %updated3, %updated4 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %next0, %next1, %next2, %next3, %next4 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-  }
-
-  %query_channel00 = index.add %head_base, %lane_column : index
-  %query_channel0 = index.add %c0, %query_channel00 : index
-  %query_channel1 = index.add %c16, %query_channel00 : index
-  %query_channel2 = index.add %c32, %query_channel00 : index
-  %query_channel3 = index.add %c48, %query_channel00 : index
-  %query_channel4 = index.add %c64, %query_channel00 : index
-  %query_tail_valid = index.cmp ult, %lane_column, %c8 : index
-  %global_query_channel0 = index.add %cohort_output_base, %query_channel0 : index
-  %global_query_channel1 = index.add %cohort_output_base, %query_channel1 : index
-  %global_query_channel2 = index.add %cohort_output_base, %query_channel2 : index
-  %global_query_channel3 = index.add %cohort_output_base, %query_channel3 : index
-  %global_query_channel4 = index.add %cohort_output_base, %query_channel4 : index
-  %query_bias0 = view.load %qkv_bias_view[%global_query_channel0] : view<3456xf32> -> f32
-  %query_bias1 = view.load %qkv_bias_view[%global_query_channel1] : view<3456xf32> -> f32
-  %query_bias2 = view.load %qkv_bias_view[%global_query_channel2] : view<3456xf32> -> f32
-  %query_bias3 = view.load %qkv_bias_view[%global_query_channel3] : view<3456xf32> -> f32
-  %query_bias4 = scf.if %query_tail_valid -> (f32) {
-    %loaded = view.load %qkv_bias_view[%global_query_channel4] : view<3456xf32> -> f32
-    scf.yield %loaded : f32
-  } else {
-    scf.yield %c0_f32 : f32
-  }
-  %query_bias_vector0 = vector.splat %query_bias0 : vector<8xf32>
-  %query_bias_vector1 = vector.splat %query_bias1 : vector<8xf32>
-  %query_bias_vector2 = vector.splat %query_bias2 : vector<8xf32>
-  %query_bias_vector3 = vector.splat %query_bias3 : vector<8xf32>
-  %query_bias_vector4 = vector.splat %query_bias4 : vector<8xf32>
-  %biased_query0 = vector.addf %query_acc0, %query_bias_vector0 : vector<8xf32>
-  %biased_query1 = vector.addf %query_acc1, %query_bias_vector1 : vector<8xf32>
-  %biased_query2 = vector.addf %query_acc2, %query_bias_vector2 : vector<8xf32>
-  %biased_query3 = vector.addf %query_acc3, %query_bias_vector3 : vector<8xf32>
-  %biased_query4 = vector.addf %query_acc4, %query_bias_vector4 : vector<8xf32>
-  vector.fragment.store<result> %biased_query0, %query_f32_view[%c0, %head_base] shape [%c16, %c16] : vector<8xf32>, view<16x288xf32>
-  %query_fragment1 = index.add %head_base, %c16 : index
-  %query_fragment2 = index.add %head_base, %c32 : index
-  %query_fragment3 = index.add %head_base, %c48 : index
-  vector.fragment.store<result> %biased_query1, %query_f32_view[%c0, %query_fragment1] shape [%c16, %c16] : vector<8xf32>, view<16x288xf32>
-  vector.fragment.store<result> %biased_query2, %query_f32_view[%c0, %query_fragment2] shape [%c16, %c16] : vector<8xf32>, view<16x288xf32>
-  vector.fragment.store<result> %biased_query3, %query_f32_view[%c0, %query_fragment3] shape [%c16, %c16] : vector<8xf32>, view<16x288xf32>
-  scf.if %query_tail_valid {
-    scf.for %element = [%c0 to %c8 step %c1] unroll {
-      %local_row = index.madd %element, %c2, %lane_row_parity : index
-      %value4 = vector.extract %biased_query4[%element] : vector<8xf32> -> f32
-      view.store %value4, %query_f32_view[%local_row, %query_channel4] : f32, view<16x288xf32>
-    }
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-
-  %first_head = index.div %workitem, %c36 : index
-  %first_pair = index.rem %workitem, %c36 : index
-  %first_head_base = index.mul %first_head, %c72 : index
-  %first_left_column = index.add %first_head_base, %first_pair : index
-  %first_right_column0 = index.add %first_pair, %c36 : index
-  %first_right_column = index.add %first_head_base, %first_right_column0 : index
-  %second_pair0 = index.add %workitem, %c128 : index
-  %second_pair_valid = index.cmp ult, %second_pair0, %c144 : index
-  %second_linear_pair = scf.select %second_pair_valid, %second_pair0, %c0 : index
-  %second_head = index.div %second_linear_pair, %c36 : index
-  %second_pair = index.rem %second_linear_pair, %c36 : index
-  %second_head_base = index.mul %second_head, %c72 : index
-  %second_left_column = index.add %second_head_base, %second_pair : index
-  %second_right_column0 = index.add %second_pair, %c36 : index
-  %second_right_column = index.add %second_head_base, %second_right_column0 : index
-  scf.for %local_row = [%c0 to %c16 step %c1] {
-    %row = index.add %query_origin, %local_row : index
-    %rotated_left0, %rotated_right0 = func.call @qwen38_vision_rotate_query_pair(%bf16, %weight_stage, %patch_width, %local_row, %row, %first_pair, %first_left_column, %first_right_column) : (i1, buffer, index, index, index, index, index, index) -> (i16, i16)
-    %rotated_left1, %rotated_right1 = scf.if %second_pair_valid -> (i16, i16) {
-      %rotated_left, %rotated_right = func.call @qwen38_vision_rotate_query_pair(%bf16, %weight_stage, %patch_width, %local_row, %row, %second_pair, %second_left_column, %second_right_column) : (i1, buffer, index, index, index, index, index, index) -> (i16, i16)
-      scf.yield %rotated_left, %rotated_right : i16, i16
-    } else {
-      scf.yield %c0_i16, %c0_i16 : i16, i16
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    view.store %rotated_left0, %query_half_view[%local_row, %first_left_column] : i16, view<16x296xi16>
-    view.store %rotated_right0, %query_half_view[%local_row, %first_right_column] : i16, view<16x296xi16>
-    scf.if %second_pair_valid {
-      view.store %rotated_left1, %query_half_view[%local_row, %second_left_column] : i16, view<16x296xi16>
-      view.store %rotated_right1, %query_half_view[%local_row, %second_right_column] : i16, view<16x296xi16>
-    }
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-
-  %key_tile_count0 = index.add %rows, %c15 : index
-  %key_tile_count = index.div %key_tile_count0, %c16 : index
-  %final_max_even, %final_sum_even, %final_max_odd, %final_sum_odd, %final_acc0, %final_acc1, %final_acc2, %final_acc3, %final_acc4 = scf.for %key_tile = [%c0 to %key_tile_count step %c1](%current_max_even = %negative_vector : vector<8xf32>, %current_sum_even = %c0_f32x8 : vector<8xf32>, %current_max_odd = %negative_vector : vector<8xf32>, %current_sum_odd = %c0_f32x8 : vector<8xf32>, %current_acc0 = %initial : vector<8xf32>, %current_acc1 = %initial : vector<8xf32>, %current_acc2 = %initial : vector<8xf32>, %current_acc3 = %initial : vector<8xf32>, %current_acc4 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-    %key_origin = index.mul %key_tile, %c16 : index
-    %key_token = index.add %key_origin, %lane_column : index
-    %key_valid = index.cmp ult, %key_token, %rows : index
-    %raw_scores = scf.for %channel = [%c0 to %c72 step %c16](%current = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
-      %channel_end = index.add %channel, %c16 : index
-      %full_channel = index.cmp ule, %channel_end, %c72 : index
-      %global_channel = index.add %head_base, %channel : index
-      %tail_channel = index.add %head_base, %c64 : index
-      %query_values = scf.if %full_channel -> (vector<16xi16>) {
-        %full = vector.load %query_half_view[%lane_column, %global_channel] : view<16x296xi16> -> vector<16xi16>
-        scf.yield %full : vector<16xi16>
-      } else {
-        %low = vector.load %query_half_view[%lane_column, %tail_channel] : view<16x296xi16> -> vector<8xi16>
-        %tail = vector.concat<0> %low, %c0_i16x8 : vector<8xi16>, vector<8xi16> -> vector<16xi16>
-        scf.yield %tail : vector<16xi16>
-      }
-      %key_values = scf.if %key_valid -> (vector<16xi16>) {
-        %loaded = scf.if %full_channel -> (vector<16xi16>) {
-          %full = vector.load %key_view[%key_token, %global_channel] : view<[%rows]x288xi16> -> vector<16xi16>
-          scf.yield %full : vector<16xi16>
+  %fin_m, %fin_l, %fin_acc0, %fin_acc1, %fin_acc2, %fin_acc3, %fin_acc4 = scf.for %k_origin = [%c0 to %rows step %c64](%cm = %neg_large : f32, %cl = %c0_f32 : f32, %ca0 = %initial : vector<8xf32>, %ca1 = %initial : vector<8xf32>, %ca2 = %initial : vector<8xf32>, %ca3 = %initial : vector<8xf32>, %ca4 = %initial : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    // Cooperative coalesced K & V load: 64 rows x 72 ch = 576 vector<8xi16> packets / 256 threads (3 rounds)
+    scf.for %round = [%c0 to %c3 step %c1] unroll {
+      %pkt = index.madd %round, %c256, %workitem : index
+      %in_pkt = index.cmp ult, %pkt, %c576 : index
+      scf.if %in_pkt {
+        %k_loc = index.div %pkt, %c9 : index
+        %ch_pkt = index.rem %pkt, %c9 : index
+        %ch_loc = index.mul %ch_pkt, %c8 : index
+        %k_glob = index.add %k_origin, %k_loc : index
+        %k_ok = index.cmp ult, %k_glob, %rows : index
+        %g_ch = index.add %head_base, %ch_loc : index
+        %kv, %vv = scf.if %k_ok -> (vector<8xi16>, vector<8xi16>) {
+          %lk = vector.load %key_view[%k_glob, %g_ch] : view<[%rows]x288xi16> -> vector<8xi16>
+          %lv = vector.load %value_view[%k_glob, %g_ch] : view<[%rows]x288xi16> -> vector<8xi16>
+          scf.yield %lk, %lv : vector<8xi16>, vector<8xi16>
         } else {
-          %low = vector.load %key_view[%key_token, %tail_channel] : view<[%rows]x288xi16> -> vector<8xi16>
-          %tail = vector.concat<0> %low, %c0_i16x8 : vector<8xi16>, vector<8xi16> -> vector<16xi16>
-          scf.yield %tail : vector<16xi16>
+          scf.yield %c0_i16x8, %c0_i16x8 : vector<8xi16>, vector<8xi16>
         }
-        scf.yield %loaded : vector<16xi16>
-      } else {
-        scf.yield %c0_i16x16 : vector<16xi16>
+        vector.store %kv, %k_lds[%k_loc, %ch_loc] : vector<8xi16>, view<64x72xi16>
+        %vc_base = index.mul %ch_pkt, %c9 : index
+        scf.for %e = [%c0 to %c8 step %c1] unroll {
+          %vc = index.add %vc_base, %e : index
+          %ve = vector.extract %vv[%e] : vector<8xi16> -> i16
+          view.store %ve, %v_lds[%vc, %k_loc] : i16, view<81x72xi16>
+        }
       }
-
-      %next = func.call @qwen38_vision_product(%bf16, %query_values, %key_values, %current) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      scf.yield %next : vector<8xf32>
     }
-    %scaled_scores0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %raw_scores, %scale_vector : vector<8xf32>
-    %scaled_scores = scf.if %key_valid -> (vector<8xf32>) {
-      scf.yield %scaled_scores0 : vector<8xf32>
-    } else {
-      scf.yield %negative_vector : vector<8xf32>
-    }
-    %lane_group_even = index.cmp eq, %lane_row_parity, %c0 : index
-    %even_scores = scf.select %lane_group_even, %scaled_scores, %negative_vector : vector<8xf32>
-    %odd_scores = scf.select %lane_group_even, %negative_vector, %scaled_scores : vector<8xf32>
-    %tile_max_even = kernel.subgroup.reduce<maxnumf> %even_scores : vector<8xf32>
-    %tile_max_odd = kernel.subgroup.reduce<maxnumf> %odd_scores : vector<8xf32>
-    %next_max_even = vector.maxnumf %current_max_even, %tile_max_even : vector<8xf32>
-    %next_max_odd = vector.maxnumf %current_max_odd, %tile_max_odd : vector<8xf32>
-    %selected_next_max = scf.select %lane_group_even, %next_max_even, %next_max_odd : vector<8xf32>
-    %score_delta = vector.subf<reassoc|nnan|ninf|nsz> %scaled_scores, %selected_next_max : vector<8xf32>
-    %raw_weight = vector.expf<afn> %score_delta : vector<8xf32>
-    %weight = scf.if %key_valid -> (vector<8xf32>) {
-      scf.yield %raw_weight : vector<8xf32>
-    } else {
-      scf.yield %c0_f32x8 : vector<8xf32>
-    }
-    %even_weight = scf.select %lane_group_even, %weight, %c0_f32x8 : vector<8xf32>
-    %odd_weight = scf.select %lane_group_even, %c0_f32x8, %weight : vector<8xf32>
-    %tile_sum_even = kernel.subgroup.reduce<addf> %even_weight : vector<8xf32>
-    %tile_sum_odd = kernel.subgroup.reduce<addf> %odd_weight : vector<8xf32>
-    %old_delta_even = vector.subf<reassoc|nnan|ninf|nsz> %current_max_even, %next_max_even : vector<8xf32>
-    %old_delta_odd = vector.subf<reassoc|nnan|ninf|nsz> %current_max_odd, %next_max_odd : vector<8xf32>
-    %old_scale_even = vector.expf<afn> %old_delta_even : vector<8xf32>
-    %old_scale_odd = vector.expf<afn> %old_delta_odd : vector<8xf32>
-    %scaled_sum_even = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_sum_even, %old_scale_even : vector<8xf32>
-    %scaled_sum_odd = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_sum_odd, %old_scale_odd : vector<8xf32>
-    %next_sum_even = vector.addf<reassoc|nnan|ninf|nsz> %scaled_sum_even, %tile_sum_even : vector<8xf32>
-    %next_sum_odd = vector.addf<reassoc|nnan|ninf|nsz> %scaled_sum_odd, %tile_sum_odd : vector<8xf32>
-    %selected_old_scale = scf.select %lane_group_even, %old_scale_even, %old_scale_odd : vector<8xf32>
-
-    func.call @qwen38_vision_store_result(%bf16, %c16, %c72, %input_stage, %c0, %probability_column, %weight) : (i1, index, index, buffer, index, index, vector<8xf32>)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %probability_lhs = func.call @qwen38_vision_load_input(%bf16, %c16, %c72, %input_stage, %c0, %probability_column) : (i1, index, index, buffer, index, index) -> (vector<16xi16>)
 
-    %value_channel00 = index.add %head_base, %lane_column : index
-    %value_channel0 = index.add %c0, %value_channel00 : index
-    %value_channel1 = index.add %c16, %value_channel00 : index
-    %value_channel2 = index.add %c32, %value_channel00 : index
-    %value_channel3 = index.add %c48, %value_channel00 : index
-    %value_channel4 = index.add %c64, %value_channel00 : index
-    %value_values0 = func.call @qwen38_vision_value_tile(%value_noalias, %cohort_offset, %rows, %value_channel0, %key_origin) : (buffer, offset, index, index, index) -> (vector<16xi16>)
-    %value_values1 = func.call @qwen38_vision_value_tile(%value_noalias, %cohort_offset, %rows, %value_channel1, %key_origin) : (buffer, offset, index, index, index) -> (vector<16xi16>)
-    %value_values2 = func.call @qwen38_vision_value_tile(%value_noalias, %cohort_offset, %rows, %value_channel2, %key_origin) : (buffer, offset, index, index, index) -> (vector<16xi16>)
-    %value_values3 = func.call @qwen38_vision_value_tile(%value_noalias, %cohort_offset, %rows, %value_channel3, %key_origin) : (buffer, offset, index, index, index) -> (vector<16xi16>)
-    %tail_channel_valid = index.cmp ult, %lane_column, %c8 : index
-    %value_values4 = scf.if %tail_channel_valid -> (vector<16xi16>) {
-      %loaded = func.call @qwen38_vision_value_tile(%value_noalias, %cohort_offset, %rows, %value_channel4, %key_origin) : (buffer, offset, index, index, index) -> (vector<16xi16>)
-      scf.yield %loaded : vector<16xi16>
-    } else {
-      scf.yield %c0_i16x16 : vector<16xi16>
+    // Process 4 sub-tiles of 16 keys from LDS (0 probability barriers, 100% register softmax!)
+    %nm_tile, %nl_tile, %na0_tile, %na1_tile, %na2_tile, %na3_tile, %na4_tile = scf.for %sub = [%c0 to %c4 step %c1](%sm = %cm : f32, %sl = %cl : f32, %sa0 = %ca0 : vector<8xf32>, %sa1 = %ca1 : vector<8xf32>, %sa2 = %ca2 : vector<8xf32>, %sa3 = %ca3 : vector<8xf32>, %sa4 = %ca4 : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %k_sub_loc = index.mul %sub, %c16 : index
+      %k_sub_glob = index.add %k_origin, %k_sub_loc : index
+      %sub_live = index.cmp ult, %k_sub_glob, %rows : index
+      %om, %ol, %oa0, %oa1, %oa2, %oa3, %oa4 = scf.if %sub_live -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %k_lds_row = index.add %k_sub_loc, %lane_column : index
+        %k0 = vector.load %k_lds[%k_lds_row, %c0] : view<64x72xi16> -> vector<16xi16>
+        %k1 = vector.load %k_lds[%k_lds_row, %c16] : view<64x72xi16> -> vector<16xi16>
+        %k2 = vector.load %k_lds[%k_lds_row, %c32] : view<64x72xi16> -> vector<16xi16>
+        %k3 = vector.load %k_lds[%k_lds_row, %c48] : view<64x72xi16> -> vector<16xi16>
+        %k4_lo = vector.load %k_lds[%k_lds_row, %c64] : view<64x72xi16> -> vector<8xi16>
+        %k4 = vector.concat<0> %k4_lo, %c0_i16x8 : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+
+        // S^T = K_sub * Q^T (16 keys x 16 queries)
+        %sc0 = func.call @qwen38_vision_product(%bf16, %k0, %q0, %initial) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %sc1 = func.call @qwen38_vision_product(%bf16, %k1, %q1, %sc0) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %sc2 = func.call @qwen38_vision_product(%bf16, %k2, %q2, %sc1) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %sc3 = func.call @qwen38_vision_product(%bf16, %k3, %q3, %sc2) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %scores = func.call @qwen38_vision_product(%bf16, %k4, %q4, %sc3) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+
+        // Build exact valid-key mask only on partial final sub-tile
+        %k_sub_end = index.add %k_sub_glob, %c16 : index
+        %is_partial = index.cmp ugt, %k_sub_end, %rows : index
+        %valid_mask = scf.if %is_partial -> (vector<8xi1>) {
+          %vm = scf.for %e = [%c0 to %c8 step %c1](%cur_m = %all_true : vector<8xi1>) -> (vector<8xi1>) unroll {
+            %kd = index.madd %e, %c2, %lane_row_parity : index
+            %kg = index.add %k_sub_glob, %kd : index
+            %ok = index.cmp ult, %kg, %rows : index
+            %nvm = vector.insert %ok into %cur_m[%e] : i1, vector<8xi1>
+            scf.yield %nvm : vector<8xi1>
+          }
+          scf.yield %vm : vector<8xi1>
+        } else {
+          scf.yield %all_true : vector<8xi1>
+        }
+
+        %nm, %nl, %alpha, %p_rhs = func.call @qwen38_vision_fa2_softmax(%bf16, %scores, %valid_mask, %is_partial, %is_odd_parity, %sm, %sl) : (i1, vector<8xf32>, vector<8xi1>, i1, i1, f32, f32) -> (f32, f32, f32, vector<16xi16>)
+
+        // Load V^T [72, 16] from padded LDS [81, 72] and accumulate O^T = alpha * O^T + V^T * P^T
+        %vv0 = vector.load %v_lds[%v_ch0, %k_sub_loc] : view<81x72xi16> -> vector<16xi16>
+        %vv1 = vector.load %v_lds[%v_ch1, %k_sub_loc] : view<81x72xi16> -> vector<16xi16>
+        %vv2 = vector.load %v_lds[%v_ch2, %k_sub_loc] : view<81x72xi16> -> vector<16xi16>
+        %vv3 = vector.load %v_lds[%v_ch3, %k_sub_loc] : view<81x72xi16> -> vector<16xi16>
+        %vv4 = scf.if %v_tail_valid -> (vector<16xi16>) {
+          %lv4 = vector.load %v_lds[%v_ch4, %k_sub_loc] : view<81x72xi16> -> vector<16xi16>
+          scf.yield %lv4 : vector<16xi16>
+        } else {
+          scf.yield %c0_i16x16 : vector<16xi16>
+        }
+
+        %al_v = vector.splat %alpha : vector<8xf32>
+        %sca0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %sa0, %al_v : vector<8xf32>
+        %sca1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %sa1, %al_v : vector<8xf32>
+        %sca2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %sa2, %al_v : vector<8xf32>
+        %sca3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %sa3, %al_v : vector<8xf32>
+        %sca4 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %sa4, %al_v : vector<8xf32>
+
+        %na0 = func.call @qwen38_vision_product(%bf16, %vv0, %p_rhs, %sca0) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %na1 = func.call @qwen38_vision_product(%bf16, %vv1, %p_rhs, %sca1) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %na2 = func.call @qwen38_vision_product(%bf16, %vv2, %p_rhs, %sca2) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %na3 = func.call @qwen38_vision_product(%bf16, %vv3, %p_rhs, %sca3) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        %na4 = func.call @qwen38_vision_product(%bf16, %vv4, %p_rhs, %sca4) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+        scf.yield %nm, %nl, %na0, %na1, %na2, %na3, %na4 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %sm, %sl, %sa0, %sa1, %sa2, %sa3, %sa4 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+      scf.yield %om, %ol, %oa0, %oa1, %oa2, %oa3, %oa4 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
-
-    %scaled_acc0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_acc0, %selected_old_scale : vector<8xf32>
-    %scaled_acc1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_acc1, %selected_old_scale : vector<8xf32>
-    %scaled_acc2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_acc2, %selected_old_scale : vector<8xf32>
-    %scaled_acc3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_acc3, %selected_old_scale : vector<8xf32>
-    %scaled_acc4 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_acc4, %selected_old_scale : vector<8xf32>
-
-    %next_acc0 = func.call @qwen38_vision_product(%bf16, %probability_lhs, %value_values0, %scaled_acc0) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-    %next_acc1 = func.call @qwen38_vision_product(%bf16, %probability_lhs, %value_values1, %scaled_acc1) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-    %next_acc2 = func.call @qwen38_vision_product(%bf16, %probability_lhs, %value_values2, %scaled_acc2) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-    %next_acc3 = func.call @qwen38_vision_product(%bf16, %probability_lhs, %value_values3, %scaled_acc3) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-    %next_acc4 = func.call @qwen38_vision_product(%bf16, %probability_lhs, %value_values4, %scaled_acc4) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %next_max_even, %next_sum_even, %next_max_odd, %next_sum_odd, %next_acc0, %next_acc1, %next_acc2, %next_acc3, %next_acc4 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    scf.yield %nm_tile, %nl_tile, %na0_tile, %na1_tile, %na2_tile, %na3_tile, %na4_tile : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
 
-  %lane_group_even = index.cmp eq, %lane_row_parity, %c0 : index
-  %final_sum = scf.select %lane_group_even, %final_sum_even, %final_sum_odd : vector<8xf32>
-  %output0_f32 = vector.divf<nnan|ninf|nsz|arcp> %final_acc0, %final_sum : vector<8xf32>
-  %output1_f32 = vector.divf<nnan|ninf|nsz|arcp> %final_acc1, %final_sum : vector<8xf32>
-  %output2_f32 = vector.divf<nnan|ninf|nsz|arcp> %final_acc2, %final_sum : vector<8xf32>
-  %output3_f32 = vector.divf<nnan|ninf|nsz|arcp> %final_acc3, %final_sum : vector<8xf32>
-  %output4_f32 = vector.divf<nnan|ninf|nsz|arcp> %final_acc4, %final_sum : vector<8xf32>
-  %output0 = func.call @qwen38_vision_round_fragment(%bf16, %output0_f32) : (i1, vector<8xf32>) -> (vector<8xi16>)
-  %output1 = func.call @qwen38_vision_round_fragment(%bf16, %output1_f32) : (i1, vector<8xf32>) -> (vector<8xi16>)
-  %output2 = func.call @qwen38_vision_round_fragment(%bf16, %output2_f32) : (i1, vector<8xf32>) -> (vector<8xi16>)
-  %output3 = func.call @qwen38_vision_round_fragment(%bf16, %output3_f32) : (i1, vector<8xf32>) -> (vector<8xi16>)
-  %output4 = func.call @qwen38_vision_round_fragment(%bf16, %output4_f32) : (i1, vector<8xf32>) -> (vector<8xi16>)
-  %context_column00 = index.add %head_base, %lane_column : index
-  %context_column0 = index.add %c0, %context_column00 : index
-  %context_column1 = index.add %c16, %context_column00 : index
-  %context_column2 = index.add %c32, %context_column00 : index
-  %context_column3 = index.add %c48, %context_column00 : index
-  %context_column4 = index.add %c64, %context_column00 : index
-  %global_context_column0 = index.add %cohort_output_base, %context_column0 : index
-  %global_context_column1 = index.add %cohort_output_base, %context_column1 : index
-  %global_context_column2 = index.add %cohort_output_base, %context_column2 : index
-  %global_context_column3 = index.add %cohort_output_base, %context_column3 : index
-  %global_context_column4 = index.add %cohort_output_base, %context_column4 : index
-  %tail_column_valid = index.cmp ult, %lane_column, %c8 : index
-  scf.for %element = [%c0 to %c8 step %c1] unroll {
-    %local_row = index.madd %element, %c2, %lane_row_parity : index
-    %context_row = index.add %query_origin, %local_row : index
-    %context_row_valid = index.cmp ult, %context_row, %rows : index
-    scf.if %context_row_valid {
-      %value0 = vector.extract %output0[%element] : vector<8xi16> -> i16
-      %value1 = vector.extract %output1[%element] : vector<8xi16> -> i16
-      %value2 = vector.extract %output2[%element] : vector<8xi16> -> i16
-      %value3 = vector.extract %output3[%element] : vector<8xi16> -> i16
-      view.store %value0, %context_view[%context_row, %global_context_column0] : i16, view<[%rows]x1152xi16>
-      view.store %value1, %context_view[%context_row, %global_context_column1] : i16, view<[%rows]x1152xi16>
-      view.store %value2, %context_view[%context_row, %global_context_column2] : i16, view<[%rows]x1152xi16>
-      view.store %value3, %context_view[%context_row, %global_context_column3] : i16, view<[%rows]x1152xi16>
-      scf.if %tail_column_valid {
-        %value4 = vector.extract %output4[%element] : vector<8xi16> -> i16
-        view.store %value4, %context_view[%context_row, %global_context_column4] : i16, view<[%rows]x1152xi16>
+  // Normalize O^T by 1/l and transpose into aliased out_lds [128, 72] for coalesced vector<8xi16> stores
+  %inv_l = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %fin_l : f32
+  %inv_v = vector.splat %inv_l : vector<8xf32>
+  %out0_f = vector.mulf<reassoc|nnan|ninf|nsz|contract> %fin_acc0, %inv_v : vector<8xf32>
+  %out1_f = vector.mulf<reassoc|nnan|ninf|nsz|contract> %fin_acc1, %inv_v : vector<8xf32>
+  %out2_f = vector.mulf<reassoc|nnan|ninf|nsz|contract> %fin_acc2, %inv_v : vector<8xf32>
+  %out3_f = vector.mulf<reassoc|nnan|ninf|nsz|contract> %fin_acc3, %inv_v : vector<8xf32>
+  %out4_f = vector.mulf<reassoc|nnan|ninf|nsz|contract> %fin_acc4, %inv_v : vector<8xf32>
+  %out0 = func.call @qwen38_vision_round_fragment(%bf16, %out0_f) : (i1, vector<8xf32>) -> (vector<8xi16>)
+  %out1 = func.call @qwen38_vision_round_fragment(%bf16, %out1_f) : (i1, vector<8xf32>) -> (vector<8xi16>)
+  %out2 = func.call @qwen38_vision_round_fragment(%bf16, %out2_f) : (i1, vector<8xf32>) -> (vector<8xi16>)
+  %out3 = func.call @qwen38_vision_round_fragment(%bf16, %out3_f) : (i1, vector<8xf32>) -> (vector<8xi16>)
+  %out4 = func.call @qwen38_vision_round_fragment(%bf16, %out4_f) : (i1, vector<8xf32>) -> (vector<8xi16>)
+
+  %q_loc = index.add %wave_q_base, %lane_column : index
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %ch_off = index.madd %e, %c2, %lane_row_parity : index
+    %ch0_l = index.add %c0, %ch_off : index
+    %ch1_l = index.add %c16, %ch_off : index
+    %ch2_l = index.add %c32, %ch_off : index
+    %ch3_l = index.add %c48, %ch_off : index
+    %v0_o = vector.extract %out0[%e] : vector<8xi16> -> i16
+    %v1_o = vector.extract %out1[%e] : vector<8xi16> -> i16
+    %v2_o = vector.extract %out2[%e] : vector<8xi16> -> i16
+    %v3_o = vector.extract %out3[%e] : vector<8xi16> -> i16
+    view.store %v0_o, %out_lds[%q_loc, %ch0_l] : i16, view<128x72xi16>
+    view.store %v1_o, %out_lds[%q_loc, %ch1_l] : i16, view<128x72xi16>
+    view.store %v2_o, %out_lds[%q_loc, %ch2_l] : i16, view<128x72xi16>
+    view.store %v3_o, %out_lds[%q_loc, %ch3_l] : i16, view<128x72xi16>
+  }
+  scf.for %e4 = [%c0 to %c4 step %c1] unroll {
+    %ch4_off = index.madd %e4, %c2, %lane_row_parity : index
+    %ch4_l = index.add %c64, %ch4_off : index
+    %v4_o = vector.extract %out4[%e4] : vector<8xi16> -> i16
+    view.store %v4_o, %out_lds[%q_loc, %ch4_l] : i16, view<128x72xi16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // 128 rows x 72 ch = 1152 vector<8xi16> packets / 256 threads (5 rounds)
+  scf.for %sround = [%c0 to %c5 step %c1] unroll {
+    %spkt = index.madd %sround, %c256, %workitem : index
+    %s_ok = index.cmp ult, %spkt, %c1152 : index
+    scf.if %s_ok {
+      %sq_loc = index.div %spkt, %c9 : index
+      %sch_pkt = index.rem %spkt, %c9 : index
+      %sch_loc = index.mul %sch_pkt, %c8 : index
+      %sq_glob = index.add %query_origin, %sq_loc : index
+      %sq_valid = index.cmp ult, %sq_glob, %rows : index
+      scf.if %sq_valid {
+        %g_out_ch = index.add %global_head_base, %sch_loc : index
+        %ov = vector.load %out_lds[%sq_loc, %sch_loc] : view<128x72xi16> -> vector<8xi16>
+        vector.store %ov, %context_view[%sq_glob, %g_out_ch] : vector<8xi16>, view<[%rows]x1152xi16>
       }
     }
   }
@@ -563,11 +401,10 @@ template.def<@qwen38.vision.attention_output> device @qwen38_vision_attention_ou
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
-  %c72 = index.constant 72 : index
   %c128 = index.constant 128 : index
   %c256 = index.constant 256 : index
   %c1152 = index.constant 1152 : index
-  %input_stage_bytes = index.constant 9216 : offset
+  %input_stage_bytes = index.constant 8192 : offset
   %weight_stage_bytes = index.constant 16384 : offset
   %c0_f32x8 = vector.splatf 0.0 : vector<8xf32>
 
@@ -605,11 +442,10 @@ template.def<@qwen38.vision.attention_output> device @qwen38_vision_attention_ou
   %output_view = buffer.view %output_noalias[%origin] : buffer -> view<[%rows]x1152xf32>
   %input_stage = buffer.alloca<workgroup> align(16) %input_stage_bytes : buffer
   %weight_stage = buffer.alloca<workgroup> align(16) %weight_stage_bytes : buffer
-  %input_stage_view = buffer.view %input_stage[%origin] : buffer -> view<64x72xi16>
   %weight_stage_view = buffer.view %weight_stage[%origin] : buffer -> view<128x64xi16>
 
   %initial = vector.fragment<init> %c0_f32x8 shape [%c16, %c16] : vector<8xf32>
-  %accumulated0, %accumulated1, %accumulated2, %accumulated3 = scf.for %column_origin = [%c0 to %c1152 step %c64](%current0 = %initial : vector<8xf32>, %current1 = %initial : vector<8xf32>, %current2 = %initial : vector<8xf32>, %current3 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %accumulated0, %accumulated1, %accumulated2, %accumulated3 = scf.for %column_origin = [%c0 to %c1152 step %c64](%current0 = %initial : vector<8xf32>, %current1 = %initial : vector<8xf32>, %current2 = %initial : vector<8xf32>, %current3 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) pipeline(%c2) {
     scf.for %input_round = [%c0 to %c4 step %c1] unroll schedule(linear) {
       %input_packet = index.madd %input_round, %c256, %workitem : index
       %input_stage_row = index.div %input_packet, %c16 : index
@@ -626,7 +462,7 @@ template.def<@qwen38.vision.attention_output> device @qwen38_vision_attention_ou
         %padding = vector.splati 0 : vector<4xi16>
         scf.yield %padding : vector<4xi16>
       }
-      vector.store %input_values, %input_stage_view[%input_stage_row, %input_stage_column] : vector<4xi16>, view<64x72xi16>
+      func.call @qwen38_vision_panel_input_store(%input_stage, %input_stage_row, %input_stage_column, %input_values) : (buffer, index, index, vector<4xi16>)
     }
 
     scf.for %weight_round = [%c0 to %c8 step %c1] unroll schedule(linear) {
@@ -647,7 +483,7 @@ template.def<@qwen38.vision.attention_output> device @qwen38_vision_attention_ou
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %next0, %next1, %next2, %next3 = scf.for %fragment_column = [%c0 to %c64 step %c16](%fragment0 = %current0 : vector<8xf32>, %fragment1 = %current1 : vector<8xf32>, %fragment2 = %current2 : vector<8xf32>, %fragment3 = %current3 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-      %lhs = func.call @qwen38_vision_load_input(%bf16, %c64, %c72, %input_stage, %wave_row, %fragment_column) : (i1, index, index, buffer, index, index) -> (vector<16xi16>)
+      %lhs = func.call @qwen38_vision_panel_input_fragment(%input_stage, %wave_row, %lane_column, %fragment_column) : (buffer, index, index, index) -> (vector<16xi16>)
       %weight_values0 = func.call @qwen38_vision_panel_weight_fragment(%c128, %weight_stage, %weight_stage_row0, %fragment_column) : (index, buffer, index, index) -> (vector<16xi16>)
       %weight_values1 = func.call @qwen38_vision_panel_weight_fragment(%c128, %weight_stage, %weight_stage_row1, %fragment_column) : (index, buffer, index, index) -> (vector<16xi16>)
       %weight_values2 = func.call @qwen38_vision_panel_weight_fragment(%c128, %weight_stage, %weight_stage_row2, %fragment_column) : (index, buffer, index, index) -> (vector<16xi16>)

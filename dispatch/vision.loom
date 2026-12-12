@@ -231,27 +231,29 @@ kernel.def target(@qwen38_vision_gfx11) @qwen38_vision_resize() {
   kernel.return
 }
 
-template.decl @qwen38.vision.key_value(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %output_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer)
+template.decl @qwen38.vision.key_value(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %output_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %query: buffer, %key: buffer, %value: buffer)
 
 kernel.def target(@qwen38_vision_gfx11) @qwen38_vision_key_value() {
   %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
+  %c6 = index.constant 6 : index
   %c16 = index.constant 16 : index
-  %c31 = index.constant 31 : index
-  %c32 = index.constant 32 : index
-  %c384 = index.constant 384 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
   %image_height = config.get @qwen38.vision.image_height : index
   %image_width = config.get @qwen38.vision.image_width : index
   %patch_height = index.div %image_height, %c16 : index
   %patch_width = index.div %image_width, %c16 : index
   %rows = index.mul %patch_height, %patch_width : index
-  %padded_rows = index.add %rows, %c31 : index
-  %row_tiles = index.div %padded_rows, %c32 : index
+  %padded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %padded_rows, %c64 : index
   %groups = config.get @qwen38.vision.group_count : index
   %heads_per_group = index.constant 4 : index
   %cohort_count = index.mul %groups, %heads_per_group : index
-  kernel.launch.config workgroups(%row_tiles, %c2, %cohort_count) workgroup_size(%c384, %c1, %c1) : index
-} launch(%residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer) {
+  // Launch (6, row_tiles, cohort_count): X varies fastest over (Q/K/V x 2 half-cohorts)
+  // so all 6 WGs on the same 64-row tile share the 294 KiB residual slice hot in L2.
+  kernel.launch.config workgroups(%c6, %row_tiles, %cohort_count) workgroup_size(%c256, %c1, %c1) : index
+} launch(%residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %query: buffer, %key: buffer, %value: buffer) {
   %image_height = config.get @qwen38.vision.image_height : index
   %image_width = config.get @qwen38.vision.image_width : index
   %patch = index.constant 16 : index
@@ -268,31 +270,35 @@ kernel.def target(@qwen38_vision_gfx11) @qwen38_vision_key_value() {
   %cohort_bytes = index.mul %cohort_rows, %cohort_row_bytes : index
   %output_offset = index.cast %cohort_bytes : index to offset
   %first_row = index.mul %group, %rows : index
-  template.apply<@qwen38.vision.key_value>(%height, %width, %bf16, %first_row, %cohort, %output_offset, %residual, %statistics, %layernorm_weight, %layernorm_bias, %qkv_weight, %qkv_bias, %key, %value) : (index, index, i1, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@qwen38.vision.key_value>(%height, %width, %bf16, %first_row, %cohort, %output_offset, %residual, %statistics, %layernorm_weight, %layernorm_bias, %qkv_weight, %qkv_bias, %query, %key, %value) : (index, index, i1, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
-template.decl @qwen38.vision.attention(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer, %output: buffer)
+template.decl @qwen38.vision.attention(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %cohort_offset: offset, %query: buffer, %key: buffer, %value: buffer, %output: buffer)
 
 template.decl @qwen38.vision.attention_output(%rows_value: index, %bf16: i1, %context: buffer, %weight: buffer, %bias: buffer, %residual: buffer, %output: buffer)
 
 kernel.def target(@qwen38_vision_gfx11) @qwen38_vision_attention() {
   %c1 = index.constant 1 : index
-  %c15 = index.constant 15 : index
+  %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
+  %c127 = index.constant 127 : index
   %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
   %image_height = config.get @qwen38.vision.image_height : index
   %image_width = config.get @qwen38.vision.image_width : index
   %patch_height = index.div %image_height, %c16 : index
   %patch_width = index.div %image_width, %c16 : index
   %rows = index.mul %patch_height, %patch_width : index
-  %padded_rows = index.add %rows, %c15 : index
-  %query_tiles = index.div %padded_rows, %c16 : index
+  %padded_rows = index.add %rows, %c127 : index
+  %query_tiles = index.div %padded_rows, %c128 : index
   %groups = config.get @qwen38.vision.group_count : index
   %heads_per_group = index.constant 4 : index
   %cohort_count = index.mul %groups, %heads_per_group : index
-  kernel.launch.config workgroups(%query_tiles, %c1, %cohort_count) workgroup_size(%c128, %c1, %c1) : index
-} launch(%residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer, %output: buffer) {
+  // FlashAttention-2: 128 queries (8 waves x 16) on 1 head per WG, 64-key LDS tiles.
+  // X varies over query_tiles of the same head so K/V (1.16 MB/head @ 1080p) stays hot in L2.
+  kernel.launch.config workgroups(%query_tiles, %c4, %cohort_count) workgroup_size(%c256, %c1, %c1) : index
+} launch(%query: buffer, %key: buffer, %value: buffer, %output: buffer) {
   %image_height = config.get @qwen38.vision.image_height : index
   %image_width = config.get @qwen38.vision.image_width : index
   %patch = index.constant 16 : index
@@ -309,7 +315,7 @@ kernel.def target(@qwen38_vision_gfx11) @qwen38_vision_attention() {
   %byte_index = index.mul %cohort_rows, %row_bytes : index
   %cohort_offset = index.cast %byte_index : index to offset
   %first_row = index.mul %group, %rows : index
-  template.apply<@qwen38.vision.attention>(%height, %width, %bf16, %first_row, %cohort, %cohort_offset, %residual, %statistics, %layernorm_weight, %layernorm_bias, %qkv_weight, %qkv_bias, %key, %value, %output) : (index, index, i1, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@qwen38.vision.attention>(%height, %width, %bf16, %first_row, %cohort, %cohort_offset, %query, %key, %value, %output) : (index, index, i1, index, index, offset, buffer, buffer, buffer, buffer)
   kernel.return
 }
 

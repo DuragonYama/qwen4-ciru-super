@@ -22,9 +22,11 @@ template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%r
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %c256 = index.constant 256 : index
-  %c1152 = index.constant 1152 : index
+  %c288 = index.constant 288 : index
   %c0_f32 = scalar.constant 0.0 : f32
+  %c0_f32x4 = vector.splatf 0.0 : vector<4xf32>
   %width = scalar.constant 1152.0 : f32
   %epsilon = scalar.constant 9.9999999999999995e-07 : f32
 
@@ -36,13 +38,16 @@ template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%r
   %residual_noalias, %statistics_noalias = buffer.assume.noalias %residual, %statistics : buffer, buffer
   %residual_view = buffer.view %residual_noalias[%origin] : buffer -> view<[%rows]x1152xf32>
   %statistics_view = buffer.view %statistics_noalias[%origin] : buffer -> view<[%rows]x2xf32>
-  %partial_sum, %partial_square_sum = scf.for %column = [%lane to %c1152 step %c256](%sum = %c0_f32 : f32, %square_sum = %c0_f32 : f32) -> (f32, f32) {
-    %value = view.load %residual_view[%row, %column] : view<[%rows]x1152xf32> -> f32
-    %next_sum = scalar.addf %sum, %value : f32
-    %square = scalar.mulf %value, %value : f32
-    %next_square_sum = scalar.addf %square_sum, %square : f32
-    scf.yield %next_sum, %next_square_sum : f32, f32
+  %partial_sum_vec, %partial_sq_vec = scf.for %packet = [%lane to %c288 step %c256](%sum_v = %c0_f32x4 : vector<4xf32>, %sq_v = %c0_f32x4 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+    %column0 = index.mul %packet, %c4 : index
+    %column = index.assume %column0 [range(%column0, 0, 1148), multiple_of(%column0, 4)] : index
+    %values = vector.load %residual_view[%row, %column] : view<[%rows]x1152xf32> -> vector<4xf32>
+    %next_sum_v = vector.addf %sum_v, %values : vector<4xf32>
+    %next_sq_v = vector.fmaf %values, %values, %sq_v : vector<4xf32>
+    scf.yield %next_sum_v, %next_sq_v : vector<4xf32>, vector<4xf32>
   }
+  %partial_sum = vector.reduce<addf> %partial_sum_vec, %c0_f32 : vector<4xf32>, f32
+  %partial_square_sum = vector.reduce<addf> %partial_sq_vec, %c0_f32 : vector<4xf32>, f32
   %sum = kernel.workgroup.reduce<addf> %partial_sum : f32
   %square_sum = kernel.workgroup.reduce<addf> %partial_square_sum : f32
   %mean = scalar.divf %sum, %width : f32
