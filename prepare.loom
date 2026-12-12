@@ -762,7 +762,6 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       %native_mtp = scalar.xori %use_dflash, %true_bit : i1
       scf.if %native_mtp {
         %c8_cap = scalar.constant 8 : i64
-        %c16_cap = scalar.constant 16 : i64
         %pm1_stage = func.call @declare_stage(%proposal_root, %c1_i64, %c1_i64, %context, %pool, %proposal_vocab_src, %draft_source, %prop_sidecar, %prop_target_roots, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
         %pm1_compact_policy = global.load @mtp_compact_head_policy : buffer
         %pm1_vocab_binding = scalar.constant 2 : i32
@@ -786,12 +785,18 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
           scf.yield %c0_i32 : i32
         }
         view.store %pl4_stage, %sb_words[2] : i32, view<9xi32>
-        %wl4_tok = scalar.minui %tokens, %c16_cap : i64
-        %wl4_spn = scalar.minui %spans, %c8_cap : i64
-        %wl4_stage = func.call @declare_stage(%warm_root, %wl4_tok, %wl4_spn, %context, %pool, %warm_emb_src, %draft_source, %warm_sidecar, %warm_target, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
-        func.call @config_i64(%wl4_stage, %sv_key, %c1_i64) : (i32, buffer, i64)
-        view.store %wl4_stage, %sb_words[3] : i32, view<9xi32>
       }
+      // Compact <=16-token, <=8-span decode warm recording for both native MTP and DFlash2:
+      // shrinks transient scratch 1024x and compile-time erases 22 dead WMMA launches/step!
+      %c8_wcap = scalar.constant 8 : i64
+      %c16_wcap = scalar.constant 16 : i64
+      %wl4_tok = scalar.minui %tokens, %c16_wcap : i64
+      %wl4_spn = scalar.minui %spans, %c8_wcap : i64
+      %wl4_stage = func.call @declare_stage(%warm_root, %wl4_tok, %wl4_spn, %context, %pool, %warm_emb_src, %draft_source, %warm_sidecar, %warm_target, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      scf.if %native_mtp {
+        func.call @config_i64(%wl4_stage, %sv_key, %c1_i64) : (i32, buffer, i64)
+      }
+      view.store %wl4_stage, %sb_words[3] : i32, view<9xi32>
     }
   } else {
     %root = buffer.constant utf8("flash_next_ple_suffix") : buffer
