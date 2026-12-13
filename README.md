@@ -20,7 +20,8 @@ Stock Ciru MASTERCLASS v6.1 (`454ca0b3`, `vision-dflash-1m-c8`) vs This Fork (`v
 | **1080p fresh (`auto`) TTFT** | `615.4 ms` | **`549.0 ms`** (`857.6 ms` wall) | **`-10.8%` (`-66.4 ms`)** |
 | **1080p repeat (LRU) TTFT** | `618.6 ms` | **`312.4 ms`** | **`1.98×` faster** |
 | **1080p low (`detail: "low"`) TTFT** | `615.0 ms` | **`196.2 ms`** | **`3.13×` faster** |
-| **37.3K cached decode** | `128.1 tok/s` | **`253.8 tok/s`** (`192 ms` TTFT) | **`1.98×` faster** |
+| **25K cached decode (`c=16` / `c=24` / `c=32`)** | — | **`402.4 / 456.2 / 525.4 tok/s`** (`592.3` pure dec @ `c=32`) | **`+9.9% / +7.1% / +12.6%`** over prior `c32` |
+| **37.3K cached decode (`c=1`)** | `128.1 tok/s` | **`253.8 tok/s`** (`192 ms` TTFT) | **`1.98×` faster** |
 | **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K/12K/32K) | **`+3 tasks`** |
 
 *GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
@@ -29,13 +30,14 @@ Stock Ciru MASTERCLASS v6.1 (`454ca0b3`, `vision-dflash-1m-c8`) vs This Fork (`v
 
 Paired with [`DuragonYama/hrx-system` (`ciru-v61-main`)](https://github.com/DuragonYama/hrx-system/tree/ciru-v61-main) (in-flight prefix-leader coalescing + `LOOM_SERVE_PREFIX_CACHE_CAPACITY=48`, `--device="amdgpu://?completion_spin_ns=200000"`):
 
-- **Wall time:** `47m 09s` (`127.3 cases/hr`) on Stock Ciru v6.1 (`c=8`) → **`24m 06s` (`249.0 cases/hr`, `1.96×` faster)** at `c=16`, matching Stock's **`95/100`** end-to-end accuracy (`100/100` hygiene, `28/29` noisy-JPEG receipt OCR, `95.6%` overall / `91.8%` Step-1 prompt cache hit, zero server errors).
+- **Wall time:** `47m 09s` (`127.3 cases/hr`) on Stock Ciru v6.1 (`c=8`) → **`24m 06s` (`249.0 cases/hr`, `1.96×` faster)** at `c=16` (`95/100`), and **`20m 20s` (`295.1 cases/hr`, `2.32×` faster)** at `c=32` (**`96/100`** accuracy, `100/100` hygiene, `28/29` noisy-JPEG receipt OCR, `95.3%–95.7%` prompt cache hit, zero server errors).
 
 ## What's Changed
 
 - **High-Concurrency Decode (`verify_m32`, `verify_m64`, `verify_m96`, `verify_m128`):**
   - Added 1-pass `M=17..32` (`dp=6`), `M=33..64` (`dp=7`), `M=65..96` (`dp=8`), and `M=97..128` (`dp=9`) verify stages with 2-tile L2-coherent grids (`workgroups(ceil(M/64), N_groups, 1)`), unlocking `w=4` speculative verification all the way to **`c=24` (`verify_m96`) and `c=32` (`verify_m128`)**.
-  - Added `@q4_fast_routes_le32`, `@q4_fast_routes_le64`, and 2-pass 32 KiB LDS `@q4_fast_routes_le128` driving 0-ULP `@g4_moe_{gate_up,down}_s4` with hot-expert `live>4` i8-WMMA, plus fused `@q4_hc_combine_normalize_moe_wide` on `verify_m64` (eliminating 40 `@experts_combine` launches + barriers).
+  - Added `@q4_fast_routes_le32`, `@q4_fast_routes_le64`, and 2-pass 32 KiB LDS `@q4_fast_routes_le128` driving 0-ULP `@g4_moe_{gate_up,down}_s4` with hot-expert `live>4` i8-WMMA, plus fused `@q4_hc_combine_normalize_moe_wide` across `dp >= 7` (`verify_m64/m96/m128`, eliminating 40 `@experts_combine` launches + barriers).
+  - Added 9-wave BF16-WMMA hyperconnection down (`@hc_down_wmma_m64_sk16` + `red16`, `1.92×` live at `24K c=32`), 4-wave FP16-WMMA DFlash attention (`@dflash_attn_wmma_split`, `2.71×–4.34×` live at `24K c=16..32`), and exact-union sparse pair QSA decode (`@qsa_mp_512_128` + unified WMMA loop in `@qsa_attention_partial_pair_p4`, `1.22×–1.27×` live at `24K c=16..32`).
   - Added 2-phase 8 KiB LDS epilogues on `@g4_dense_m32` & `@g4_head_m32*`, L2-coherent flipped grid on `@g4_head_m64*`, fused `@g4_dec_qkvz_m64` + `@g4_dense_prefill_wmma` (`ssm_out`/`attn_q`/`attn_o`) for `dp >= 8`, 4-part QSA split-K, and compile-time erasure of dead 0-WG wide launches on narrow buckets.
 - **Single-Stream Decode & DFlash2:**
   - Fused `M<=16` route-table emission (`@q4_route_fused_top10_tasks`) + Stage-1 `@g4_h256_q8_pack` / `fast_routes` overlap behind shared expert gate/up.

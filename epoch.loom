@@ -377,9 +377,9 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
         %tasks_ep = buffer.alloca<global> align(256) %tasks_b_ep : buffer
         command.launch @flash_next_route_prepack[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %route_cnt, %tasks_ep, %xq_ep, %xsc_ep) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
         %c7_ep = index.constant 7 : index
-        %fuse_moe_m64 = index.cmp eq, %dp_ep, %c7_ep : index
+        %fuse_moe_m64 = index.cmp uge, %dp_ep, %c7_ep : index
         %pm, %pi = scf.if %fuse_moe_m64 -> (buffer, buffer) {
-          // 09d-2: verify_m64 (dp==7) fuses @experts_combine into @q4_hc_combine[_normalize]_moe_wide!
+          // 09d-2: verify_m64/m96/m128 (dp>=7) fuses @experts_combine into @q4_hc_combine[_normalize]_moe_wide!
           // Eliminates 40 @experts_combine launches + 40 barriers + %branch_pp round-trip (0.000-ULP!).
           %rd_rb_pp = index.constant 32768 : offset
           %rd_b_pp = index.scale %tokens, %rd_rb_pp : index, offset -> offset

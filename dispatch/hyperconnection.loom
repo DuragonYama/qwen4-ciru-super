@@ -48,6 +48,8 @@ kernel.decl @hc_down_ss_m8_g4_8w(%active_rows: index) launch(%span_arg: buffer, 
 kernel.decl @hc_down_ss_m32_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
 
 kernel.decl @hc_down_ss_m64_g4_8w(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
+kernel.decl @hc_down_wmma_m64_sk16(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_inject_arg: buffer, %part_arg: buffer, %ipart_arg: buffer)
+kernel.decl @hc_down_wmma_m64_red16(%active_rows: index) launch(%span_arg: buffer, %part_arg: buffer, %ipart_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
 
 kernel.decl @hc_up_bfly4f_m1_exact(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
 
@@ -119,8 +121,20 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
       %is_m32_stage = index.cmp eq, %dot_mode, %c6_hc : index
       %is_m64_stage = index.cmp uge, %dot_mode, %c7_hc : index
       scf.if %is_m64_stage {
-        // dot_packet == 7|8|9 (verify_m64/m96/m128, M=33..128): 1-pass/2-batch HC Down+Inject + HC Up+Mix (0 dead launches, 0.000-ULP + TSAN-clean!)
-        kernel.launch @hc_down_ss_m64_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+        // dot_packet == 8|9 (verify_m96/m128, M=65..128): 9-wave BF16-WMMA all-N sk16 (1.92x faster);
+        // dot_packet == 7 (verify_m64, M=33..64): keep 0.000-ULP scalar hc_down_ss_m64_g4_8w (preserves 38/38 c=1 parity!)
+        %c8_hc = index.constant 8 : index
+        %is_m96_stage = index.cmp uge, %dot_mode, %c8_hc : index
+        scf.if %is_m96_stage {
+          %sk16_pb = index.constant 2097152 : offset
+          %sk16_ipb = index.constant 32768 : offset
+          %sk16_p = buffer.alloca<global> align(256) %sk16_pb : buffer
+          %sk16_ip = buffer.alloca<global> align(256) %sk16_ipb : buffer
+          kernel.launch @hc_down_wmma_m64_sk16[%eff_rows](%span, %normalized, %down_inject, %sk16_p, %sk16_ip) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+          kernel.launch @hc_down_wmma_m64_red16[%eff_rows](%span, %sk16_p, %sk16_ip, %lowrank, %injection) : [index](buffer, buffer, buffer, buffer, buffer)
+        } else {
+          kernel.launch @hc_down_ss_m64_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
+        }
         kernel.launch @hc_up_s4_64f[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
       } else {
       scf.if %is_m32_stage {
