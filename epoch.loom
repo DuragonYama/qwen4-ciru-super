@@ -48,12 +48,16 @@ command.decl @flash_next_qsa_attention(%workload_count: index, %layer: index, %k
 
 command.decl @flash_next_route(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer)
 command.decl @flash_next_route_cnt(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %cnt_buf: buffer)
+command.decl @flash_next_route_prepack(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %cnt_buf: buffer, %tasks: buffer, %xq: buffer, %xsc: buffer)
 kernel.decl @q4_route_zero_counter(%enabled: i1) launch(%counter_arg: buffer)
+func.decl pure @flash_next_shared_overlap() -> (i1)
+func.decl pure @q4_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
 
 kernel.decl @q4_hc_combine_moe_wide(%live_rows: index) launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer, %res_a: buffer, %inj_a: buffer, %out_a: buffer)
 command.decl @flash_next_experts_routed_wide(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %shared_hidden: buffer, %shared: buffer, %routed_down: buffer)
 command.decl @flash_next_hc_combine_moe_mix(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %experts: buffer, %weights: buffer, %shared: buffer, %gate: buffer, %residual: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
 command.decl @flash_next_experts(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %output: buffer)
+command.decl @flash_next_experts_prepacked(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %tasks: buffer, %xq: buffer, %xsc: buffer, %output: buffer)
 
 command.def public @flash_next_body() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %outputs_only = scalar.constant false : i1
@@ -322,7 +326,13 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
       %shared_output_bytes = index.scale %tokens, %shared_output_row_bytes : index, offset -> offset
       %shared_hidden = buffer.alloca<global> align(256) %shared_hidden_bytes : buffer
       %shared = buffer.alloca<global> align(256) %shared_output_bytes : buffer
-      command.launch @flash_next_route_cnt[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %route_cnt) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      %wide_mode = config.get @flash_next.wide_stage : index
+      %is_wide_moe = index.cmp ne, %wide_mode, %c0 : index
+      %ov_ep = func.call pure @flash_next_shared_overlap() : () -> (i1)
+      %not_wide_ep = scalar.xori %is_wide_moe, %neural_enabled : i1
+      %dp_ge2 = index.cmp uge, %dp_ep, %c2_ep : index
+      %pp_0 = scalar.andi %ov_ep, %not_wide_ep : i1
+      %use_prepack = scalar.andi %pp_0, %dp_ge2 : i1
       %after_layer = index.add %layer, %c1 : index
       %last = index.cmp eq, %after_layer, %end_layer : index
       %output = scf.if %last -> (buffer) {
@@ -333,9 +343,38 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
       }
       %before_ple = index.cmp eq, %layer, %c0 : index
       %separate = scalar.ori %before_ple, %last : i1
-      %wide_mode = config.get @flash_next.wide_stage : index
-      %is_wide_moe = index.cmp ne, %wide_mode, %c0 : index
-      %next_mixed, %next_injection = scf.if %is_wide_moe -> (buffer, buffer) {
+      %next_mixed, %next_injection = scf.if %use_prepack -> (buffer, buffer) {
+        %xq_rb_ep = index.constant 2048 : offset %xsc_rb_ep = index.constant 32 : offset
+        %xq_b_ep = index.scale %tokens, %xq_rb_ep : index, offset -> offset
+        %xsc_b_ep = index.scale %tokens, %xsc_rb_ep : index, offset -> offset
+        %xq_ep = buffer.alloca<global> align(256) %xq_b_ep : buffer
+        %xsc_ep = buffer.alloca<global> align(256) %xsc_b_ep : buffer
+        %c128_ep = index.constant 128 : index
+        %rcap_ep, %_rf_ep, %rbytes_ep = func.call pure @q4_record_extent(%tokens, %c128_ep) : (index, index) -> (index, index, offset)
+        %hdr_b_ep = index.constant 4 : offset
+        %rec_tot_ep = index.scale %rcap_ep, %rbytes_ep : index, offset -> offset
+        %tasks_b_ep = index.add %hdr_b_ep, %rec_tot_ep : offset
+        %tasks_ep = buffer.alloca<global> align(256) %tasks_b_ep : buffer
+        command.launch @flash_next_route_prepack[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %route_cnt, %tasks_ep, %xq_ep, %xsc_ep) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        %branch_pp = buffer.alloca<global> align(256) %hidden_bytes : buffer
+        command.launch @flash_next_experts_prepacked[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %tasks_ep, %xq_ep, %xsc_ep, %branch_pp) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        %pm, %pi = scf.if %separate -> (buffer, buffer) {
+          kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch_pp, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
+          scf.yield %attention_mixed, %attention_injection : buffer, buffer
+        } else {
+          %next_layer = index.add %layer, %c1 : index
+          %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2048xf32>
+          %mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+          %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+          %next_di = command.parameter %parameters, "blk.{}.hc_attn_down_inject.weight"[%next_layer] : view<2263040xi8>
+          %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<2228224xi8>
+          command.launch @flash_next_hc_combine_mix[%workload_count, %workload_count, %allow_quantized, %next_gamma, %next_di, %up_weight](%epoch, %attention, %branch_pp, %ffn_injection, %output, %injection, %mixed) : [index, index, i1, view<4x2048xf32>, view<2263040xi8>, view<2228224xi8>](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+          scf.yield %mixed, %injection : buffer, buffer
+        }
+        scf.yield %pm, %pi : buffer, buffer
+      } else {
+      command.launch @flash_next_route_cnt[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %route_cnt) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      %fb_m, %fb_i = scf.if %is_wide_moe -> (buffer, buffer) {
         // Wide-prefill (wide_stage == 1) MoE-Fused HC Combine (Gufo PR #1614 Item #3, 0.000-ULP):
         // Eliminates %branch (16.8 MB write + 4x read) & 40 @experts_combine launches/chunk!
         %routed_down_row_bytes = index.constant 32768 : offset
@@ -374,6 +413,8 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
           scf.yield %mixed, %injection : buffer, buffer
         }
         scf.yield %sm, %si : buffer, buffer
+      }
+      scf.yield %fb_m, %fb_i : buffer, buffer
       }
       // DFlash2 target hidden-state taps: completed 0-based layers [19, 23, 27, 31, 35]
       // (RadixArk/Qwen4-35B-A3B-Dflash2), averaged over 4 HC streams into %residual[%features_origin].

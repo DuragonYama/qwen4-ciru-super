@@ -431,6 +431,49 @@ command.def public @flash_next_experts(%workload_count: index, %layer: index) la
   command.return
 }
 
+// 08i (v8-P1d): Stage-2 FFN experts consuming pre-built %tasks and pre-packed %xq/%xsc from Stage 1 (dp=2..7, overlap=1, layers 0..39).
+// Starts @g4_moe_gate_up_{dec,s4} immediately with ZERO pre-pass barrier!
+command.def public @flash_next_experts_prepacked(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %tasks: buffer, %xq: buffer, %xsc: buffer, %output: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %hidden_row_bytes = index.constant 8192 : offset
+  %down_row_bytes = index.constant 32768 : offset
+  %hidden_bytes = index.scale %tokens, %hidden_row_bytes : index, offset -> offset
+  %down_bytes = index.scale %tokens, %down_row_bytes : index, offset -> offset
+  %routed_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %routed_down = buffer.alloca<global> align(256) %down_bytes : buffer
+
+  %hq_rb = index.constant 4096 : offset %hsc_rb = index.constant 64 : offset
+  %hq_bytes = index.scale %tokens, %hq_rb : index, offset -> offset
+  %hsc_bytes = index.scale %tokens, %hsc_rb : index, offset -> offset
+  %hq = buffer.alloca<global> align(256) %hq_bytes : buffer
+  %hsc = buffer.alloca<global> align(256) %hsc_bytes : buffer
+
+  %c2_dp = index.constant 2 : index
+  %dp_exp = config.get @flash_next.dot_packet : index
+  %dp_is_m1 = index.cmp eq, %dp_exp, %c2_dp : index
+
+  command.concurrent {
+    command.launch @flash_next_shared_expert_down[%workload_count, %layer](%parameters, %span, %shared_hidden, %shared) : [index, index](buffer, buffer, buffer, buffer)
+    command.serial {
+      %gate_w = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<138936320xi8>
+      %up_w = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<138936320xi8>
+      %down_w = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<140509184xi8>
+      scf.if %dp_is_m1 {
+        kernel.launch @g4_moe_gate_up_dec[%workload_count](%span, %xq, %xsc, %ids, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, buffer, view<138936320xi8>, view<138936320xi8>, buffer)
+        kernel.launch @g4_h256_q8_pack_routes[%workload_count](%span, %routed_hidden, %hq, %hsc) : [index](buffer, buffer, buffer, buffer)
+        kernel.launch @g4_moe_down_dec[%workload_count](%span, %hq, %hsc, %ids, %down_w, %routed_down) : [index](buffer, buffer, buffer, buffer, view<140509184xi8>, buffer)
+      } else {
+        kernel.launch @g4_moe_gate_up_s4[%workload_count](%xq, %xsc, %tasks, %gate_w, %up_w, %routed_hidden) : [index](buffer, buffer, buffer, view<138936320xi8>, view<138936320xi8>, buffer)
+        kernel.launch @g4_h256_q8_pack_routes[%workload_count](%span, %routed_hidden, %hq, %hsc) : [index](buffer, buffer, buffer, buffer)
+        kernel.launch @g4_moe_down_s4[%workload_count](%hq, %hsc, %tasks, %down_w, %routed_down) : [index](buffer, buffer, buffer, view<140509184xi8>, buffer)
+      }
+    }
+  }
+
+  kernel.launch @experts_combine[%workload_count](%span, %routed_down, %weights, %shared, %shared_gate, %output) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
 
 // Wide-prefill (wide_stage == 1, M >= 128) routed+shared expert execution returning %routed_down
 // directly for @q4_hc_combine_invrms_moe_wide / @q4_hc_combine_moe_wide (Gufo PR #1614 Item #3).
