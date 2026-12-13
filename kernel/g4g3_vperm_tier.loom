@@ -665,7 +665,8 @@ kernel.def target(@g4g3_w32) @g4_dec_qkvz_m16(%active_rows: index, %qkv_width: i
 }
 
 // 1-Pass 4-Wave Split-K Transposed i8-WMMA Dense Decode helper for M=17..32 (c=4..16! Reads weights ONCE for all 32 tokens!)
-func.def inline @g4_dense_dec_grp_m32(%out_cap: index, %n: index, %k: index, %end: index, %grp: index, %wave: index, %lane: index, %wmma_lds: view<4x32x32xf32>, %xq: buffer, %xsc: buffer, %w: buffer, %out: buffer) {
+// Uses 2-phase 8 KiB LDS epilogue (view<4x16x32xf32>) -> raises occupancy 50% -> 62.5% (20 waves/WGP), 0.000-ULP!
+func.def inline @g4_dense_dec_grp_m32(%out_cap: index, %n: index, %k: index, %end: index, %grp: index, %wave: index, %lane: index, %wmma_lds: view<4x16x32xf32>, %xq: buffer, %xsc: buffer, %w: buffer, %out: buffer) {
   %cap = config.get @flash_next.token_count : index
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index %c8 = index.constant 8 : index %c16 = index.constant 16 : index %c32 = index.constant 32 : index %c256 = index.constant 256 : index
@@ -799,32 +800,53 @@ func.def inline @g4_dense_dec_grp_m32(%out_cap: index, %n: index, %k: index, %en
     }
     scf.yield %nd00, %nd01, %nd10, %nd11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
+  // 2-phase 8 KiB LDS epilogue (16 rows per phase -> raises m32 occupancy 50% -> 62.5%, 0.000-ULP!)
   %col1 = index.add %lane16, %c16 : index
+  %w_tok0 = index.mul %wave, %c4 : index
+  // Phase 0: rows 0..15
   scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
-    %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr1 = index.add %rr0, %c16 : index
-    %v00 = vector.extract %d00[%ri] : vector<8xf32> -> f32
-    %v01 = vector.extract %d01[%ri] : vector<8xf32> -> f32
-    %v10 = vector.extract %d10[%ri] : vector<8xf32> -> f32
-    %v11 = vector.extract %d11[%ri] : vector<8xf32> -> f32
-    view.store %v00, %wmma_lds[%wave, %rr0, %lane16] : f32, view<4x32x32xf32>
-    view.store %v01, %wmma_lds[%wave, %rr0, %col1] : f32, view<4x32x32xf32>
-    view.store %v10, %wmma_lds[%wave, %rr1, %lane16] : f32, view<4x32x32xf32>
-    view.store %v11, %wmma_lds[%wave, %rr1, %col1] : f32, view<4x32x32xf32>
+    %ri2 = index.mul %ri, %c2 : index %rr = index.add %ri2, %half : index
+    %v00 = vector.extract %d00[%ri] : vector<8xf32> -> f32 view.store %v00, %wmma_lds[%wave, %rr, %lane16] : f32, view<4x16x32xf32>
+    %v01 = vector.extract %d01[%ri] : vector<8xf32> -> f32 view.store %v01, %wmma_lds[%wave, %rr, %col1] : f32, view<4x16x32xf32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %w_tok0 = index.mul %wave, %c8 : index
-  scf.for %ti = [%c0 to %c8 step %c1] unroll schedule(linear) {
-    %tok = index.add %w_tok0, %ti : index
-    %tok_ok = index.cmp ult, %tok, %end_o : index
+  scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
+    %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
+    %tok_ok = index.cmp ult, %lr, %end_o : index
     scf.if %tok_ok {
-      %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
-      %p0 = view.load %wmma_lds[%c0, %tok, %lane] : view<4x32x32xf32> -> f32
-      %p1 = view.load %wmma_lds[%c1, %tok, %lane] : view<4x32x32xf32> -> f32
-      %p2 = view.load %wmma_lds[%c2, %tok, %lane] : view<4x32x32xf32> -> f32
-      %p3 = view.load %wmma_lds[%c3, %tok, %lane] : view<4x32x32xf32> -> f32
+      %tok_s = index.assume %lr [ge(%lr, 0), lt(%lr, %oc_b)] : index
+      %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x16x32xf32> -> f32
+      %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x16x32xf32> -> f32
+      %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x16x32xf32> -> f32
+      %p3 = view.load %wmma_lds[%c3, %lr, %lane] : view<4x16x32xf32> -> f32
       %q0 = scalar.addf %p0, %p1 : f32 %q1 = scalar.addf %p2, %p3 : f32 %tot = scalar.addf %q0, %q1 : f32
       %yv = scalar.mulf %tot, %row_sc : f32 %bf = scalar.fptrunc %yv : f32 to bf16
       view.store %bf, %ov[%tok_s, %row] : bf16, view<[%oc_b]x[%n_b]xbf16>
+    }
+  }
+  // Phase 1: rows 16..31 (workgroup-uniform has_m1)
+  scf.if %has_m1 {
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+      %ri2 = index.mul %ri, %c2 : index %rr = index.add %ri2, %half : index
+      %v10 = vector.extract %d10[%ri] : vector<8xf32> -> f32 view.store %v10, %wmma_lds[%wave, %rr, %lane16] : f32, view<4x16x32xf32>
+      %v11 = vector.extract %d11[%ri] : vector<8xf32> -> f32 view.store %v11, %wmma_lds[%wave, %rr, %col1] : f32, view<4x16x32xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
+      %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
+      %tok = index.add %lr, %c16 : index
+      %tok_ok = index.cmp ult, %tok, %end_o : index
+      scf.if %tok_ok {
+        %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
+        %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p3 = view.load %wmma_lds[%c3, %lr, %lane] : view<4x16x32xf32> -> f32
+        %q0 = scalar.addf %p0, %p1 : f32 %q1 = scalar.addf %p2, %p3 : f32 %tot = scalar.addf %q0, %q1 : f32
+        %yv = scalar.mulf %tot, %row_sc : f32 %bf = scalar.fptrunc %yv : f32 to bf16
+        view.store %bf, %ov[%tok_s, %row] : bf16, view<[%oc_b]x[%n_b]xbf16>
+      }
     }
   }
   func.return
@@ -841,15 +863,15 @@ kernel.def target(@g4g3_w32) @g4_dense_m32(%active_rows: index, %outputs: index)
   %span, %xq, %xsc, %w, %out = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg : buffer, buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %cap) : (buffer, index) -> (index)
-  %c0 = index.constant 0 : index %o0 = index.constant 0 : offset %o16384 = index.constant 16384 : offset
-  %lds_b = buffer.alloca<workgroup> align(16) %o16384 : buffer
-  %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x32x32xf32>
+  %c0 = index.constant 0 : index %o0 = index.constant 0 : offset %o8192 = index.constant 8192 : offset
+  %lds_b = buffer.alloca<workgroup> align(16) %o8192 : buffer
+  %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x32xf32>
   %nz = index.cmp ugt, %end, %c0 : index
   scf.if %nz {
     %grp = kernel.workgroup.id<x> : index
     %wave_raw = kernel.subgroup.id : index %wave = index.assume %wave_raw [range(%wave_raw, 0, 3)] : index
     %lane_raw = kernel.subgroup.lane.id : index %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
-    func.call @g4_dense_dec_grp_m32(%out_cap, %n, %k, %end, %grp, %wave, %lane, %wmma_lds, %xq, %xsc, %w, %out) : (index, index, index, index, index, index, index, view<4x32x32xf32>, buffer, buffer, buffer, buffer)
+    func.call @g4_dense_dec_grp_m32(%out_cap, %n, %k, %end, %grp, %wave, %lane, %wmma_lds, %xq, %xsc, %w, %out) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
   }
   kernel.return
 }
@@ -867,9 +889,9 @@ kernel.def target(@g4g3_w32) @g4_dec_qkvz_m32(%active_rows: index, %qkv_width: i
   %cap = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %cap) : (buffer, index) -> (index)
   %c0 = index.constant 0 : index %c32 = index.constant 32 : index %c128 = index.constant 128 : index %c2048 = index.constant 2048 : index
-  %o0 = index.constant 0 : offset %o16384 = index.constant 16384 : offset
-  %lds_b = buffer.alloca<workgroup> align(16) %o16384 : buffer
-  %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x32x32xf32>
+  %o0 = index.constant 0 : offset %o8192 = index.constant 8192 : offset
+  %lds_b = buffer.alloca<workgroup> align(16) %o8192 : buffer
+  %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x32xf32>
   %wg = kernel.workgroup.id<x> : index
   %wave_raw = kernel.subgroup.id : index %wave = index.assume %wave_raw [range(%wave_raw, 0, 3)] : index
   %lane_raw = kernel.subgroup.lane.id : index %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
@@ -887,10 +909,10 @@ kernel.def target(@g4g3_w32) @g4_dec_qkvz_m32(%active_rows: index, %qkv_width: i
     %q_grps = index.div %qw_b, %c32 : index
     %is_q = index.cmp ult, %wg, %q_grps : index
     scf.if %is_q {
-      func.call @g4_dense_dec_grp_m32(%qkv_cap, %qw, %c2048, %end, %wg, %wave, %lane, %wmma_lds, %xq, %xsc, %qwb, %qkv) : (index, index, index, index, index, index, index, view<4x32x32xf32>, buffer, buffer, buffer, buffer)
+      func.call @g4_dense_dec_grp_m32(%qkv_cap, %qw, %c2048, %end, %wg, %wave, %lane, %wmma_lds, %xq, %xsc, %qwb, %qkv) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
     } else {
       %z_grp = index.sub %wg, %q_grps : index
-      func.call @g4_dense_dec_grp_m32(%cap, %zw, %c2048, %end, %z_grp, %wave, %lane, %wmma_lds, %xq, %xsc, %zwb, %zb) : (index, index, index, index, index, index, index, view<4x32x32xf32>, buffer, buffer, buffer, buffer)
+      func.call @g4_dense_dec_grp_m32(%cap, %zw, %c2048, %end, %z_grp, %wave, %lane, %wmma_lds, %xq, %xsc, %zwb, %zb) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
     }
   }
   kernel.return
@@ -6209,7 +6231,7 @@ func.def inline @g4_head_m32_impl(%mode: index, %is_short: i1, %expanded: i1, %o
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index %c8 = index.constant 8 : index %c16 = index.constant 16 : index %c32 = index.constant 32 : index
   %o0 = index.constant 0 : offset %o4224 = index.constant 4224 : offset %o33792 = index.constant 33792 : offset
-  %o33920 = index.constant 33920 : offset %o16384 = index.constant 16384 : offset
+  %o33920 = index.constant 33920 : offset %o8192 = index.constant 8192 : offset
   %m_tile = kernel.workgroup.id<y> : index %m_base = index.mul %m_tile, %c32 : index
   %active = index.cmp ult, %m_base, %end : index
   scf.if %active {
@@ -6240,8 +6262,8 @@ func.def inline @g4_head_m32_impl(%mode: index, %is_short: i1, %expanded: i1, %o
     %rs_off = index.add %grp_off, %o33792 : offset
     %xv = buffer.view %xq[%o0] : buffer -> view<[%xr_b]x8x64xi32>
     %xsv = buffer.view %xsc[%o0] : buffer -> view<[%xr_b]x8xf32>
-    %lds_b = buffer.alloca<workgroup> align(16) %o16384 : buffer
-    %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x32x32xf32>
+    %lds_b = buffer.alloca<workgroup> align(16) %o8192 : buffer
+    %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x32xf32>
 
     %tok0_r = index.add %m_base, %lane16 : index %tok0_ok = index.cmp ult, %tok0_r, %end : index
     %tok0_s = scf.select %tok0_ok, %tok0_r, %c0 : index %tok0 = index.assume %tok0_s [ge(%tok0_s, 0), lt(%tok0_s, %xr_b)] : index
@@ -6350,31 +6372,58 @@ func.def inline @g4_head_m32_impl(%mode: index, %is_short: i1, %expanded: i1, %o
       }
       scf.yield %nt00, %nt01, %nt10, %nt11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
+    // 2-phase 8 KiB LDS epilogue (16 rows per phase -> raises head_m32 occupancy 50% -> 62.5%, 0.000-ULP!)
     %col1 = index.add %lane16, %c16 : index
-    scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
-      %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr1 = index.add %rr0, %c16 : index
-      %v00 = vector.extract %d00[%ri] : vector<8xf32> -> f32 view.store %v00, %wmma_lds[%wave, %rr0, %lane16] : f32, view<4x32x32xf32>
-      %v01 = vector.extract %d01[%ri] : vector<8xf32> -> f32 view.store %v01, %wmma_lds[%wave, %rr0, %col1] : f32, view<4x32x32xf32>
-      %v10 = vector.extract %d10[%ri] : vector<8xf32> -> f32 view.store %v10, %wmma_lds[%wave, %rr1, %lane16] : f32, view<4x32x32xf32>
-      %v11 = vector.extract %d11[%ri] : vector<8xf32> -> f32 view.store %v11, %wmma_lds[%wave, %rr1, %col1] : f32, view<4x32x32xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %rsv = buffer.view %w[%rs_off] : buffer -> view<32xf32>
     %rs = view.load %rsv[%lane] : view<32xf32> -> f32
-    %w_tok0 = index.mul %wave, %c8 : index
-    scf.for %ti = [%c0 to %c8 step %c1] {
-      %lr = index.add %w_tok0, %ti : index
+    %w_tok0 = index.mul %wave, %c4 : index
+    // Phase 0: rows m_base + 0..15
+    scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+      %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index
+      %v00 = vector.extract %d00[%ri] : vector<8xf32> -> f32 view.store %v00, %wmma_lds[%wave, %rr0, %lane16] : f32, view<4x16x32xf32>
+      %v01 = vector.extract %d01[%ri] : vector<8xf32> -> f32 view.store %v01, %wmma_lds[%wave, %rr0, %col1] : f32, view<4x16x32xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %ti = [%c0 to %c4 step %c1] {
+      %lr_r = index.add %w_tok0, %ti : index
+      %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
       %gm = index.add %m_base, %lr : index
       %ok = index.cmp ult, %gm, %end : index
       scf.if %ok {
         %gm_s = index.assume %gm [ge(%gm, 0), lt(%gm, %rows_b)] : index
-        %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x32x32xf32> -> f32
-        %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x32x32xf32> -> f32
-        %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x32x32xf32> -> f32
-        %p3 = view.load %wmma_lds[%c3, %lr, %lane] : view<4x32x32xf32> -> f32
+        %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x16x32xf32> -> f32
+        %p3 = view.load %wmma_lds[%c3, %lr, %lane] : view<4x16x32xf32> -> f32
         %q0 = scalar.addf %p0, %p1 : f32 %q1 = scalar.addf %p2, %p3 : f32 %tot = scalar.addf %q0, %q1 : f32
         %val = scalar.mulf %tot, %rs : f32
         func.call @g4_head_epilogue_store(%mode, %is_short, %expanded, %rows_b, %gm_s, %wg_x, %col, %lane, %val, %out, %excl_buf, %aux_buf) : (index, i1, i1, index, index, index, index, index, f32, buffer, buffer, buffer)
+      }
+    }
+    // Phase 1: rows m_base + 16..31 (workgroup-uniform has_m1)
+    scf.if %has_m1 {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
+        %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index
+        %v10 = vector.extract %d10[%ri] : vector<8xf32> -> f32 view.store %v10, %wmma_lds[%wave, %rr0, %lane16] : f32, view<4x16x32xf32>
+        %v11 = vector.extract %d11[%ri] : vector<8xf32> -> f32 view.store %v11, %wmma_lds[%wave, %rr0, %col1] : f32, view<4x16x32xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.for %ti = [%c0 to %c4 step %c1] {
+        %lr_r = index.add %w_tok0, %ti : index
+        %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
+        %gm = index.add %m_b16, %lr : index
+        %ok = index.cmp ult, %gm, %end : index
+        scf.if %ok {
+          %gm_s = index.assume %gm [ge(%gm, 0), lt(%gm, %rows_b)] : index
+          %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x16x32xf32> -> f32
+          %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x16x32xf32> -> f32
+          %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x16x32xf32> -> f32
+          %p3 = view.load %wmma_lds[%c3, %lr, %lane] : view<4x16x32xf32> -> f32
+          %q0 = scalar.addf %p0, %p1 : f32 %q1 = scalar.addf %p2, %p3 : f32 %tot = scalar.addf %q0, %q1 : f32
+          %val = scalar.mulf %tot, %rs : f32
+          func.call @g4_head_epilogue_store(%mode, %is_short, %expanded, %rows_b, %gm_s, %wg_x, %col, %lane, %val, %out, %excl_buf, %aux_buf) : (index, i1, i1, index, index, index, index, index, f32, buffer, buffer, buffer)
+        }
       }
     }
   }
