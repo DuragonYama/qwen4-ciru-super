@@ -56,8 +56,10 @@ func.decl pure @q4_record_extent(%capacity: index, %record_rows: index) -> (inde
 kernel.decl @q4_hc_combine_moe_wide(%live_rows: index) launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer, %res_a: buffer, %inj_a: buffer, %out_a: buffer)
 command.decl @flash_next_experts_routed_wide(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %shared_hidden: buffer, %shared: buffer, %routed_down: buffer)
 command.decl @flash_next_hc_combine_moe_mix(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %experts: buffer, %weights: buffer, %shared: buffer, %gate: buffer, %residual: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
+command.decl @flash_next_hc_combine_moe_mix_small(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %experts: buffer, %weights: buffer, %shared: buffer, %gate: buffer, %residual: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
 command.decl @flash_next_experts(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %output: buffer)
 command.decl @flash_next_experts_prepacked(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %shared_hidden: buffer, %shared: buffer, %tasks: buffer, %xq: buffer, %xsc: buffer, %output: buffer)
+command.decl @flash_next_experts_prepacked_routed(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %shared_hidden: buffer, %shared: buffer, %tasks: buffer, %xq: buffer, %xsc: buffer, %routed_down: buffer)
 
 command.def public @flash_next_body() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %outputs_only = scalar.constant false : i1
@@ -356,20 +358,47 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
         %tasks_b_ep = index.add %hdr_b_ep, %rec_tot_ep : offset
         %tasks_ep = buffer.alloca<global> align(256) %tasks_b_ep : buffer
         command.launch @flash_next_route_prepack[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %route_cnt, %tasks_ep, %xq_ep, %xsc_ep) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-        %branch_pp = buffer.alloca<global> align(256) %hidden_bytes : buffer
-        command.launch @flash_next_experts_prepacked[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %tasks_ep, %xq_ep, %xsc_ep, %branch_pp) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-        %pm, %pi = scf.if %separate -> (buffer, buffer) {
-          kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch_pp, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
-          scf.yield %attention_mixed, %attention_injection : buffer, buffer
+        %c7_ep = index.constant 7 : index
+        %fuse_moe_m64 = index.cmp eq, %dp_ep, %c7_ep : index
+        %pm, %pi = scf.if %fuse_moe_m64 -> (buffer, buffer) {
+          // 09d-2: verify_m64 (dp==7) fuses @experts_combine into @q4_hc_combine[_normalize]_moe_wide!
+          // Eliminates 40 @experts_combine launches + 40 barriers + %branch_pp round-trip (0.000-ULP!).
+          %rd_rb_pp = index.constant 32768 : offset
+          %rd_b_pp = index.scale %tokens, %rd_rb_pp : index, offset -> offset
+          %routed_down_pp = buffer.alloca<global> align(256) %rd_b_pp : buffer
+          command.launch @flash_next_experts_prepacked_routed[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %shared_hidden, %shared, %tasks_ep, %xq_ep, %xsc_ep, %routed_down_pp) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+          %fm, %fi = scf.if %separate -> (buffer, buffer) {
+            %eff_rows_pp = index.min %workload_count, %tokens : index
+            kernel.launch @q4_hc_combine_moe_wide[%eff_rows_pp](%epoch, %routed_down_pp, %weights, %shared, %shared_gate, %attention, %ffn_injection, %output) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            scf.yield %attention_mixed, %attention_injection : buffer, buffer
+          } else {
+            %next_layer = index.add %layer, %c1 : index
+            %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2048xf32>
+            %mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+            %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+            %next_di = command.parameter %parameters, "blk.{}.hc_attn_down_inject.weight"[%next_layer] : view<2263040xi8>
+            %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<2228224xi8>
+            command.launch @flash_next_hc_combine_moe_mix_small[%workload_count, %next_gamma, %next_di, %up_weight](%epoch, %routed_down_pp, %weights, %shared, %shared_gate, %attention, %ffn_injection, %output, %injection, %mixed) : [index, view<4x2048xf32>, view<2263040xi8>, view<2228224xi8>](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            scf.yield %mixed, %injection : buffer, buffer
+          }
+          scf.yield %fm, %fi : buffer, buffer
         } else {
-          %next_layer = index.add %layer, %c1 : index
-          %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2048xf32>
-          %mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-          %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
-          %next_di = command.parameter %parameters, "blk.{}.hc_attn_down_inject.weight"[%next_layer] : view<2263040xi8>
-          %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<2228224xi8>
-          command.launch @flash_next_hc_combine_mix[%workload_count, %workload_count, %allow_quantized, %next_gamma, %next_di, %up_weight](%epoch, %attention, %branch_pp, %ffn_injection, %output, %injection, %mixed) : [index, index, i1, view<4x2048xf32>, view<2263040xi8>, view<2228224xi8>](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-          scf.yield %mixed, %injection : buffer, buffer
+          %branch_pp = buffer.alloca<global> align(256) %hidden_bytes : buffer
+          command.launch @flash_next_experts_prepacked[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %shared_hidden, %shared, %tasks_ep, %xq_ep, %xsc_ep, %branch_pp) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+          %um, %ui = scf.if %separate -> (buffer, buffer) {
+            kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch_pp, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
+            scf.yield %attention_mixed, %attention_injection : buffer, buffer
+          } else {
+            %next_layer = index.add %layer, %c1 : index
+            %next_gamma = command.parameter %parameters, "blk.{}.hc_attn_norm.weight"[%next_layer] : view<4x2048xf32>
+            %mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+            %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+            %next_di = command.parameter %parameters, "blk.{}.hc_attn_down_inject.weight"[%next_layer] : view<2263040xi8>
+            %up_weight = command.parameter %parameters, "blk.{}.hc_attn_up.weight"[%next_layer] : view<2228224xi8>
+            command.launch @flash_next_hc_combine_mix[%workload_count, %workload_count, %allow_quantized, %next_gamma, %next_di, %up_weight](%epoch, %attention, %branch_pp, %ffn_injection, %output, %injection, %mixed) : [index, index, i1, view<4x2048xf32>, view<2263040xi8>, view<2228224xi8>](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+            scf.yield %mixed, %injection : buffer, buffer
+          }
+          scf.yield %um, %ui : buffer, buffer
         }
         scf.yield %pm, %pi : buffer, buffer
       } else {

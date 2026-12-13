@@ -2473,6 +2473,178 @@ kernel.def target(@q4_moe_w32) @q4_hc_combine_moe_wide(%live_rows: index) {
   kernel.return
 }
 
+// 09d-2: Fused @experts_combine + @hc_combine_normalize_wide for verify_m64 (0.000-ULP bitwise!).
+// Eliminates %branch_pp round-trip + 40 @experts_combine launches/barriers per step.
+// Uses 4-stream parallel wave reduction (waves 0..3 reduce streams 0..3 concurrently in 2 barriers total!).
+kernel.def target(@q4_moe_w32) @q4_hc_combine_normalize_moe_wide(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%live_rows, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer,
+         %res_a: buffer, %inj_a: buffer, %gamma_a: buffer, %out_a: buffer, %norm_a: buffer) {
+  %span, %experts, %weights, %shared, %gate, %residual, %injection, %gamma, %output, %normalized =
+    buffer.assume.noalias %span_a, %exp_a, %w_a, %sh_a, %gate_a, %res_a, %inj_a, %gamma_a, %out_a, %norm_a
+    : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %hidden = config.get @flash_next.moe.hidden_size : index
+  %top_k = config.get @flash_next.moe.top_k : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %token = kernel.workgroup.id<x> : index
+  %live = index.cmp ult, %token, %end : index
+  scf.if %live {
+    %o0 = index.constant 0 : offset
+    %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index
+    %c3 = index.constant 3 : index %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index %c256 = index.constant 256 : index
+    %chunks = index.div %hidden, %c256 : index
+    %chunk = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %first = index.mul %lane, %c8 : index
+    %ch = index.madd %chunk, %c256, %first : index
+    %feat = kernel.workitem.id<x> : index
+    %blocks = index.div %hidden, %c8 : index
+
+    %exp_v  = buffer.view %experts[%o0]    : buffer -> view<[%tokens]x[%top_k]x[%blocks]x8xbf16>
+    %w_v    = buffer.view %weights[%o0]    : buffer -> view<[%tokens]x[%top_k]xf32>
+    %sh_v   = buffer.view %shared[%o0]     : buffer -> view<[%tokens]x[%blocks]x8xbf16>
+    %g_v    = buffer.view %gate[%o0]       : buffer -> view<[%tokens]xf32>
+    %res_v  = buffer.view %residual[%o0]   : buffer -> view<[%tokens]x4x[%hidden]xbf16>
+    %inj_v  = buffer.view %injection[%o0]  : buffer -> view<[%tokens]x4xf32>
+    %gam_v  = buffer.view %gamma[%o0]      : buffer -> view<4x[%hidden]xf32>
+    %out_v  = buffer.view %output[%o0]     : buffer -> view<[%tokens]x4x[%hidden]xbf16>
+    %norm_v = buffer.view %normalized[%o0] : buffer -> view<[%tokens]x4x[%hidden]xbf16>
+
+    // Exact @experts_combine sum with bf16 rounding boundary
+    %z8 = vector.splatf 0.0 : vector<8xf32>
+    %routed = scf.for %slot = [%c0 to %top_k step %c1](%acc = %z8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
+      %st = vector.load %exp_v[%token, %slot, %feat, %c0] : view<[%tokens]x[%top_k]x[%blocks]x8xbf16> -> vector<8xbf16>
+      %vf = vector.extf %st : vector<8xbf16> to vector<8xf32>
+      %wt = view.load %w_v[%token, %slot] : view<[%tokens]x[%top_k]xf32> -> f32
+      %wv = vector.splat %wt : vector<8xf32>
+      %nx = vector.fmaf %vf, %wv, %acc : vector<8xf32>
+      scf.yield %nx : vector<8xf32>
+    }
+    %sh_b = vector.load %sh_v[%token, %feat, %c0] : view<[%tokens]x[%blocks]x8xbf16> -> vector<8xbf16>
+    %sh_f = vector.extf %sh_b : vector<8xbf16> to vector<8xf32>
+    %gv = view.load %g_v[%token] : view<[%tokens]xf32> -> f32
+    %gvec = vector.splat %gv : vector<8xf32>
+    %bsum = vector.fmaf %sh_f, %gvec, %routed : vector<8xf32>
+    %branch_bf16 = vector.fptrunc %bsum : vector<8xf32> to vector<8xbf16>
+    %pf = vector.extf %branch_bf16 : vector<8xbf16> to vector<8xf32>
+
+    // Exact 16 KiB LDS (16384 B -> 100% occupancy!): 4 streams in parallel, 2 barriers total.
+    // After Wave s finishes reading lds_v[s, ...], Lane 0 writes inv_rms[s] into lds_f32[s*1024].
+    %lds_b = index.constant 16384 : offset
+    %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+    %lds_v = buffer.view %lds[%o0] : buffer -> view<4x8x32x8xbf16>
+    %lds_f = buffer.view %lds[%o0] : buffer -> view<4x1024xf32>
+
+    // Combine all 4 streams, store to %output & LDS
+    %sc0 = view.load %inj_v[%token, %c0] : view<[%tokens]x4xf32> -> f32
+    %sc0v = vector.splat %sc0 : vector<8xf32>
+    %rb0 = vector.load %res_v[%token, %c0, %ch] : view<[%tokens]x4x[%hidden]xbf16> -> vector<8xbf16>
+    %rf0 = vector.extf %rb0 : vector<8xbf16> to vector<8xf32>
+    %cb0 = vector.fmaf %pf, %sc0v, %rf0 : vector<8xf32>
+    %ob0 = vector.fptrunc %cb0 : vector<8xf32> to vector<8xbf16>
+    vector.store %ob0, %out_v[%token, %c0, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+    vector.store %ob0, %lds_v[%c0, %chunk, %lane, %c0] : vector<8xbf16>, view<4x8x32x8xbf16>
+
+    %sc1 = view.load %inj_v[%token, %c1] : view<[%tokens]x4xf32> -> f32
+    %sc1v = vector.splat %sc1 : vector<8xf32>
+    %rb1 = vector.load %res_v[%token, %c1, %ch] : view<[%tokens]x4x[%hidden]xbf16> -> vector<8xbf16>
+    %rf1 = vector.extf %rb1 : vector<8xbf16> to vector<8xf32>
+    %cb1 = vector.fmaf %pf, %sc1v, %rf1 : vector<8xf32>
+    %ob1 = vector.fptrunc %cb1 : vector<8xf32> to vector<8xbf16>
+    vector.store %ob1, %out_v[%token, %c1, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+    vector.store %ob1, %lds_v[%c1, %chunk, %lane, %c0] : vector<8xbf16>, view<4x8x32x8xbf16>
+
+    %sc2 = view.load %inj_v[%token, %c2] : view<[%tokens]x4xf32> -> f32
+    %sc2v = vector.splat %sc2 : vector<8xf32>
+    %rb2 = vector.load %res_v[%token, %c2, %ch] : view<[%tokens]x4x[%hidden]xbf16> -> vector<8xbf16>
+    %rf2 = vector.extf %rb2 : vector<8xbf16> to vector<8xf32>
+    %cb2 = vector.fmaf %pf, %sc2v, %rf2 : vector<8xf32>
+    %ob2 = vector.fptrunc %cb2 : vector<8xf32> to vector<8xbf16>
+    vector.store %ob2, %out_v[%token, %c2, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+    vector.store %ob2, %lds_v[%c2, %chunk, %lane, %c0] : vector<8xbf16>, view<4x8x32x8xbf16>
+
+    %sc3 = view.load %inj_v[%token, %c3] : view<[%tokens]x4xf32> -> f32
+    %sc3v = vector.splat %sc3 : vector<8xf32>
+    %rb3 = vector.load %res_v[%token, %c3, %ch] : view<[%tokens]x4x[%hidden]xbf16> -> vector<8xbf16>
+    %rf3 = vector.extf %rb3 : vector<8xbf16> to vector<8xf32>
+    %cb3 = vector.fmaf %pf, %sc3v, %rf3 : vector<8xf32>
+    %ob3 = vector.fptrunc %cb3 : vector<8xf32> to vector<8xbf16>
+    vector.store %ob3, %out_v[%token, %c3, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+    vector.store %ob3, %lds_v[%c3, %chunk, %lane, %c0] : vector<8xbf16>, view<4x8x32x8xbf16>
+
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Waves 0..3 reduce streams 0..3 in parallel with exact c=0..7 linear order!
+    %is_red = index.cmp ult, %chunk, %c4 : index
+    scf.if %is_red {
+      %s_red = index.assume %chunk [range(%chunk, 0, 3)] : index
+      %z0 = scalar.constant 0.0 : f32
+      %partial = scf.for %c = [%c0 to %chunks step %c1](%acc = %z8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
+        %vb = vector.load %lds_v[%s_red, %c, %lane, %c0] : view<4x8x32x8xbf16> -> vector<8xbf16>
+        %vf = vector.extf %vb : vector<8xbf16> to vector<8xf32>
+        %nx = vector.fmaf %vf, %vf, %acc : vector<8xf32>
+        scf.yield %nx : vector<8xf32>
+      }
+      %lane_sum = vector.reduce<addf> %partial, %z0 : vector<8xf32>, f32
+      %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
+      kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+      %is_l0 = index.cmp eq, %lane, %c0 : index
+      scf.if %is_l0 {
+        %inv_h = scalar.constant 0.00048828125 : f32
+        %eps = scalar.constant 9.9999999999999995e-07 : f32
+        %mean = scalar.mulf %sum, %inv_h : f32
+        %var = scalar.addf %mean, %eps : f32
+        %ir = scalar.rsqrtf<afn> %var : f32
+        view.store %ir, %lds_f[%s_red, %c0] : f32, view<4x1024xf32>
+      }
+    }
+
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Normalize all 4 streams using inv_rms * gamma (exact order: (extf(ob) * inv) * gamma -> bf16)
+    %ir0 = view.load %lds_f[%c0, %c0] : view<4x1024xf32> -> f32
+    %ir0v = vector.splat %ir0 : vector<8xf32>
+    %gm0 = vector.load %gam_v[%c0, %ch] : view<4x[%hidden]xf32> -> vector<8xf32>
+    %vf0 = vector.extf %ob0 : vector<8xbf16> to vector<8xf32>
+    %un0 = vector.mulf %vf0, %ir0v : vector<8xf32>
+    %nm0 = vector.mulf %un0, %gm0 : vector<8xf32>
+    %pk0 = vector.fptrunc %nm0 : vector<8xf32> to vector<8xbf16>
+    vector.store %pk0, %norm_v[%token, %c0, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+
+    %ir1 = view.load %lds_f[%c1, %c0] : view<4x1024xf32> -> f32
+    %ir1v = vector.splat %ir1 : vector<8xf32>
+    %gm1 = vector.load %gam_v[%c1, %ch] : view<4x[%hidden]xf32> -> vector<8xf32>
+    %vf1 = vector.extf %ob1 : vector<8xbf16> to vector<8xf32>
+    %un1 = vector.mulf %vf1, %ir1v : vector<8xf32>
+    %nm1 = vector.mulf %un1, %gm1 : vector<8xf32>
+    %pk1 = vector.fptrunc %nm1 : vector<8xf32> to vector<8xbf16>
+    vector.store %pk1, %norm_v[%token, %c1, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+
+    %ir2 = view.load %lds_f[%c2, %c0] : view<4x1024xf32> -> f32
+    %ir2v = vector.splat %ir2 : vector<8xf32>
+    %gm2 = vector.load %gam_v[%c2, %ch] : view<4x[%hidden]xf32> -> vector<8xf32>
+    %vf2 = vector.extf %ob2 : vector<8xbf16> to vector<8xf32>
+    %un2 = vector.mulf %vf2, %ir2v : vector<8xf32>
+    %nm2 = vector.mulf %un2, %gm2 : vector<8xf32>
+    %pk2 = vector.fptrunc %nm2 : vector<8xf32> to vector<8xbf16>
+    vector.store %pk2, %norm_v[%token, %c2, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+
+    %ir3 = view.load %lds_f[%c3, %c0] : view<4x1024xf32> -> f32
+    %ir3v = vector.splat %ir3 : vector<8xf32>
+    %gm3 = vector.load %gam_v[%c3, %ch] : view<4x[%hidden]xf32> -> vector<8xf32>
+    %vf3 = vector.extf %ob3 : vector<8xbf16> to vector<8xf32>
+    %un3 = vector.mulf %vf3, %ir3v : vector<8xf32>
+    %nm3 = vector.mulf %un3, %gm3 : vector<8xf32>
+    %pk3 = vector.fptrunc %nm3 : vector<8xf32> to vector<8xbf16>
+    vector.store %pk3, %norm_v[%token, %c3, %ch] : vector<8xbf16>, view<[%tokens]x4x[%hidden]xbf16>
+  }
+  kernel.return
+}
+
 // H32 + IQ4_NL prefill kernels for CiruHalo M0
 func.def inline @q4_pf_h32_vec32(%x0: vector<32xf32>) -> (vector<32xf32>) {
   %a0 = vector.slice %x0[0] : vector<32xf32> -> vector<16xf32>

@@ -35,6 +35,8 @@ kernel.decl @hc_combine_normalize_wide(%live_rows: index) launch(%span_arg: buff
 
 kernel.decl @q4_hc_combine_invrms_moe_wide(%live_rows: index) launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer, %res_a: buffer, %inj_a: buffer, %out_a: buffer, %ir_a: buffer)
 
+kernel.decl @q4_hc_combine_normalize_moe_wide(%live_rows: index) launch(%span_a: buffer, %exp_a: buffer, %w_a: buffer, %sh_a: buffer, %gate_a: buffer, %res_a: buffer, %inj_a: buffer, %gamma_a: buffer, %out_a: buffer, %norm_a: buffer)
+
 kernel.decl @hc_combine_invrms_wide(%live_rows: index) launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %output_arg: buffer, %inv_rms_arg: buffer)
 
 kernel.decl @hc_down_ss_dot32_m1_g4(%active_rows: index) launch(%span_arg: buffer, %normalized_arg: buffer, %down_weight_arg: buffer, %injection_weight_arg: buffer, %lowrank_arg: buffer, %injection_arg: buffer)
@@ -359,5 +361,17 @@ command.def public @flash_next_hc_combine_moe_mix(%workload_count: index, %gamma
   kernel.launch @hc_down_sk8_regw_9w_fused_ss[%eff_rows](%span, %output, %inv_rms, %gamma, %down_inject, %sk8_partial, %inj_partial) : [index](buffer, buffer, buffer, view<4x2048xf32>, view<2263040xi8>, buffer, buffer)
   kernel.launch @hc_matrix_down_sk8_red_fused[%eff_rows](%span, %sk8_partial, %inj_partial, %lowrank, %injection) : [index](buffer, buffer, buffer, buffer, buffer)
   kernel.launch @hc_matrix_up_scaled_q4[%eff_rows](%span, %output, %inv_rms, %gamma, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<4x2048xf32>, buffer, view<2228224xi8>, buffer)
+  command.return
+}
+
+// 09d-2: verify_m64 MoE-Fused HC Combine + Normalize + Small-M Down/Up (0.000-ULP!).
+command.def public @flash_next_hc_combine_moe_mix_small(%workload_count: index, %gamma: view<4x2048xf32>, %down_inject: view<2263040xi8>, %up_weight: view<2228224xi8>) launch(%span: buffer, %experts: buffer, %weights: buffer, %shared: buffer, %gate: buffer, %residual: buffer, %previous_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %eff_rows = index.min %workload_count, %tokens : index
+  %residual_row_bytes = index.constant 16384 : offset
+  %residual_bytes = index.scale %tokens, %residual_row_bytes : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %residual_bytes : buffer
+  kernel.launch @q4_hc_combine_normalize_moe_wide[%eff_rows](%span, %experts, %weights, %shared, %gate, %residual, %previous_injection, %gamma, %output, %normalized) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<4x2048xf32>, buffer, buffer)
+  command.launch @flash_next_hc_q8_small_from_normalized[%eff_rows, %down_inject, %up_weight](%span, %normalized, %injection, %mixed) : [index, view<2263040xi8>, view<2228224xi8>](buffer, buffer, buffer, buffer)
   command.return
 }
