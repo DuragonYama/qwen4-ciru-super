@@ -4,7 +4,7 @@ High-throughput fork of the `.loom` inference program from [`ciruai/Qwen4-35B-A3
 
 > Ciru AI's original upstream model card is preserved untouched in [`UPSTREAM_README.md`](UPSTREAM_README.md). This `.loom` program is also **100% compatible with Stock HRX `0.3.0`** (zero new compiler ops or runtime ABI requirements).
 
-## Benchmarks (`lumi-strixhalo`, AMD Strix Halo `gfx1151` 128 GB, 120 W)
+## Benchmarks (Bosgame M5, AMD Ryzen AI Max+ 395 / `gfx1151`, 128 GB, 120 W)
 
 Back-to-back runs (`2026-12-13`, exact preset-to-preset, unique per-lane prompts, zero GPU contention) comparing Stock `ROCm/hrx-system` `0.3.0+ciru.1` + Stock `ciruai/Qwen4-35B-A3B-Ciru-MASTERCLASS` v6.1 vs This Fork (`DuragonYama/qwen4-ciru-super` + `DuragonYama/hrx-system` `ciru-v61-main`, `incoai` Hybrid Q4_K DFlash2):
 
