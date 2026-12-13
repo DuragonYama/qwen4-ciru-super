@@ -27,6 +27,7 @@ Back-to-back runs (`2026-12-13`, exact preset-to-preset, unique per-lane prompts
 | **1080p `detail: "low"` TTFT** | `611.3 ms` | **`331.0 ms`** (`196 ms` on JPEG) | **`1.85×–3.13×`** |
 | **16× Cold-Wave Burst (`~18.5K` prefix)** | `83.41 s` (`0%` cache hit) | **`5.53 s`** (`93.7%` cache hit) | **`15.1×`** |
 | **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K–32K) | **`+3`** |
+| **100-task multi-step + vision suite** (`c=8` vs `c=32`) | `47m 09s` (`127.3/hr`, `79.6%` cache, `95/100`) | **`20m 04s`** (`299.0/hr`, `95.5%` cache, `93/100`) | **`2.35×`** |
 
 *\*1M-context DFlash2 comparison: Stock `vision-dflash-1m-c8` caps at 8 active rows and queues excess requests, while this fork runs 16/32 active rows (`vision-dflash-1m-c16`/`c32`, `w=4` via `verify_m96`/`verify_m128`). On shared-prefix prompts at `c=32`, Fork 1M DFlash2 peaks at `692.5 tok/s` vs Stock 64K MTP (`he-fast-c32`) `651.6 tok/s`. GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
 
