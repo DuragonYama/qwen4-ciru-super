@@ -6,31 +6,35 @@ High-throughput fork of the `.loom` inference program from [`ciruai/Qwen4-35B-A3
 
 ## Benchmarks (`lumi-strixhalo`, AMD Strix Halo `gfx1151` 128 GB, 120 W)
 
-Stock Ciru MASTERCLASS v6.1 (`454ca0b3`, `vision-dflash-1m-c8`) vs This Fork (`vision-dflash-1m-c16` default, plus opt-in `vision-dflash-1m-c32`, using `incoai` Hybrid Q4_K DFlash2):
+Fresh back-to-back runs (`2026-12-13`, identical prompts, zero GPU contention) comparing Stock `ROCm/hrx-system` `0.3.0+ciru.1` + Stock Ciru MASTERCLASS v6.1 (`vision-dflash-1m-c8` for `c=1..8`, Stock's fastest 64K MTP `he-fast-c32*` for `c=16..32`) vs This Fork (`DuragonYama/qwen4-ciru-super` + `DuragonYama/hrx-system` `ciru-v61-main`, `incoai` Hybrid Q4_K DFlash2):
 
-| Workload | Stock Ciru v6.1 | **This Fork** | Delta |
+| Workload | Stock Loom + Stock Ciru v6.1 | **This Fork (`v10`)** | Speedup / Delta |
 |---|---:|---:|---:|
-| **`c=1` decode** | `145.8 tok/s` | **`162.0 tok/s`** (`1.64 s` wall, `66 ms` TTFT) | **`+11.1%`** |
-| **`c=2` decode** | `169.9 tok/s` | **`204.9 tok/s`** (`107.2/lane`, `80 ms` TTFT) | **`+20.6%`** |
-| **`c=4` decode** | `219.2 tok/s` | **`277.2 tok/s`** (`71.3/lane`, `105 ms` TTFT) | **`+26.5%`** |
-| **`c=8` decode** | `250.6 tok/s` | **`354.9 tok/s`** (`47.4/lane`, `154 ms` TTFT) | **`+41.6%`** |
-| **`c=16` decode** | `360.6 tok/s` | **`449.6 tok/s`** (`30.5/lane`, `239 ms` TTFT) | **`+24.7%`** |
-| **`c=24` decode** (`vision-dflash-1m-c32`) | — | **`524.8 tok/s`** (`23.6/lane`, `345 ms` TTFT) | **`+45.5%` over Stock peak** |
-| **`c=32` decode** (`vision-dflash-1m-c32`) | — | **`593.6 tok/s`** (`20.2/lane`, `464 ms` TTFT) | **`+64.6%` (`1.65×`) over Stock peak** |
-| **1080p fresh (`auto`) TTFT** | `615.4 ms` | **`549.0 ms`** (`857.6 ms` wall) | **`-10.8%` (`-66.4 ms`)** |
-| **1080p repeat (LRU) TTFT** | `618.6 ms` | **`312.4 ms`** | **`1.98×` faster** |
-| **1080p low (`detail: "low"`) TTFT** | `615.0 ms` | **`196.2 ms`** | **`3.13×` faster** |
-| **25K cached decode (`c=16` / `c=24` / `c=32`)** | — | **`402.4 / 456.2 / 525.4 tok/s`** (`592.3` pure dec @ `c=32`) | **`+9.9% / +7.1% / +12.6%`** over prior `c32` |
-| **37.3K cached decode (`c=1`)** | `128.1 tok/s` | **`253.8 tok/s`** (`192 ms` TTFT) | **`1.98×` faster** |
-| **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K/12K/32K) | **`+3 tasks`** |
+| **`c=1` short decode** (`256` out) | `139.4 tok/s` (`145.3/l`, `1.84 s`) | **`152.5 tok/s`** (`161.0/l`, `1.68 s`) | **`+9.4%`** (`+10.8%/l`) |
+| **`c=2` short decode** (`256` out) | `198.1 tok/s` (`103.3/l`, `2.58 s`) | **`220.3 tok/s`** (`132.6/l`, `2.32 s`) | **`+11.2%`** (`+28.4%/l`) |
+| **`c=4` short decode** (`256` out) | `253.3 tok/s` (`65.8/l`, `4.04 s`) | **`303.8 tok/s`** (`79.9/l`, `3.37 s`) | **`+19.9%`** (`+21.4%/l`) |
+| **`c=8` short decode** (`256` out) | `286.9 tok/s` (`37.2/l`, `7.14 s`) | **`384.9 tok/s`** (`52.2/l`, `5.32 s`) | **`+34.2%`** (`+40.3%/l`) |
+| **`c=16` short decode** (`256` out) | `473.5 tok/s*` (`32.3/l`, 64K MTP) | **`498.9 tok/s`** (`34.5/l`, **1M DFlash2**) | **`+5.4%`** (`+38%` vs Stock DFlash2) |
+| **`c=24` short decode** (`256` out) | `575.5 tok/s*` (`26.2/l`, 64K MTP) | **`597.3 tok/s`** (`27.6/l`, **1M DFlash2**) | **`+3.8%`** (16× larger ctx) |
+| **`c=32` short decode** (`256` out) | `651.6 tok/s*` (`22.6/l`, 64K MTP) | **`692.5 tok/s`** (`23.7/l`, **1M DFlash2**) | **`+6.3%`** (`11.83 s` wall) |
+| **25K cached `c=1`** (`1M DFlash2`) | `73.6 tok/s` (`80.9 ms` TTFT) | **`110.6 tok/s`** (`44.6 ms` TTFT) | **`+50.3%` (`1.50×`)**, `-45%` TTFT |
+| **25K cached `c=8`** (`1M DFlash2`) | `222.5 tok/s` (`198.3 ms` TTFT) | **`259.7 tok/s`** (`120.7 ms` TTFT) | **`+16.7%`**, `-39%` TTFT |
+| **25K cached `c=16`** (`he-fast-c32`) | `358.2 tok/s` (`403.0 ms` TTFT) | **`443.0 tok/s`** (`174.3 ms` TTFT) | **`+23.7%`**, `2.31×` faster TTFT |
+| **25K cached `c=24`** (`he-fast-c32`) | `418.9 tok/s` (`537.3 ms` TTFT) | **`476.7 tok/s`** (`243.6 ms` TTFT) | **`+13.8%`**, `2.21×` faster TTFT |
+| **25K cached `c=32`** (`he-fast-c32`) | `466.1 tok/s` (`747.9 ms` TTFT) | **`524.8 tok/s`** (`308.6 ms` TTFT) | **`+12.6%`**, `2.42×` faster TTFT |
+| **1080p fresh (`auto`) TTFT** | `610.8 ms` | **`545.1 ms`** | **`-10.8%`** (`-65.7 ms`) |
+| **1080p repeat (LRU) TTFT** | `609.7 ms` | **`314.8 ms`** | **`1.94×` faster** |
+| **1080p `detail: "low"` TTFT** | `611.3 ms` | **`331.0 ms`** (`196.2 ms` on JPEG) | **`1.85×–3.13×` faster** |
+| **16× Cold-Wave Burst (`~18.5K` sys)** | `83.41 s` (`0/16` hits, `0.0%`) | **`5.53 s`** (`15/16` hits, `93.7%`) | **`15.1×` faster** |
+| **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K/12K/32K) | **`+3 tasks`**, 0 drift |
 
-*GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
+*Stock's default 1M DFlash2 preset caps at 8 rows; for `c=16..32` short decode Stock is given its fastest high-concurrency preset (`he-fast-c32`, 64K MTP), and `25K c=16..32` matches `he-fast-c32` preset-to-preset. On `vision-dflash-1m-c32`, `25K c=32` also reaches `525.4 tok/s` agg (`592.3 tok/s` pure decode). GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
 
 ### Real-World Agentic Throughput (100 Unseen Multi-Step + Vision Cases, 120 W)
 
-Paired with [`DuragonYama/hrx-system` (`ciru-v61-main`)](https://github.com/DuragonYama/hrx-system/tree/ciru-v61-main) (in-flight prefix-leader coalescing + `LOOM_SERVE_PREFIX_CACHE_CAPACITY=48`, `--device="amdgpu://?completion_spin_ns=200000"`):
+Paired with [`DuragonYama/hrx-system` (`ciru-v61-main`)](https://github.com/DuragonYama/hrx-system/tree/ciru-v61-main) (in-flight prefix-leader coalescing + `LOOM_SERVE_PREFIX_CACHE_CAPACITY=96`, `--device="amdgpu://?completion_spin_ns=200000"`, alongside a live 26B Gemma-4 polisher on the same GPU):
 
-- **Wall time:** `47m 09s` (`127.3 cases/hr`) on Stock Ciru v6.1 (`c=8`) → **`24m 06s` (`249.0 cases/hr`, `1.96×` faster)** at `c=16` (`95/100`), and **`20m 20s` (`295.1 cases/hr`, `2.32×` faster)** at `c=32` (**`96/100`** accuracy, `100/100` hygiene, `28/29` noisy-JPEG receipt OCR, `95.3%–95.7%` prompt cache hit, zero server errors).
+- **Wall time:** `47m 09s` (`127.3 cases/hr`) on Stock Ciru v6.1 (`c=8`) → **`24m 06s` (`249.0 cases/hr`, `1.96×` faster)** at `c=16` (`95/100`), and **`20m 04s` (`299.0 cases/hr`, `2.35×` faster)** on `v10` at `c=32` (`60/60` Core-60, `93/100` overall, `100/100` hygiene, `95.5%` prompt cache hit, `0` big evictions, zero server errors / zero MES warnings; prior `v9 c=32` hit `20m 20s` / `96/100`).
 
 ## What's Changed
 
