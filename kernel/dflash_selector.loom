@@ -369,6 +369,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_masked: index) {
 } launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %plan_arg: buffer, %carry_arg: buffer, %logits_arg: buffer, %top_ids_arg: buffer, %top_scores_arg: buffer) {
   %epoch, %origins, %block_epoch, %span_meta, %plan, %carry, %logits, %top_ids, %top_scores = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %plan_arg, %carry_arg, %logits_arg, %top_ids_arg, %top_scores_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth_tk = config.get @flash_next.draft_depth : index
   %packet_capacity = config.get @qwen38.packet_capacity : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -382,7 +383,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_masked: index) {
   %c149728 = index.constant 149728 : index
   %c248044 = index.constant 248044 : index
   %c248077 = index.constant 248077 : index
-  %max_masked = index.mul %max_spans, %c15 : index
+  %max_masked = index.mul %max_spans, %max_depth_tk : index
   %row = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
   %origin = index.constant 0 : offset
@@ -392,7 +393,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16(%live_masked: index) {
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
   %mper_v = index.cast %mper_w : i32 to index
-  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, %max_depth_tk)] : index
   %total = index.mul %scnt, %m_per : index
   %live = index.cmp ult, %row, %total : index
   // LDS: 1939 chunk maxima (7808 B) + 16 chosen chunk ids (64 B) + 2048 staged logits (8192 B)
@@ -765,6 +766,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16_bmax(%live_masked: index) {
 } launch(%epoch_arg: buffer, %origins_arg: buffer, %block_epoch_arg: buffer, %span_meta_arg: buffer, %plan_arg: buffer, %carry_arg: buffer, %logits_arg: buffer, %bmax_arg: buffer, %top_ids_arg: buffer, %top_scores_arg: buffer) {
   %epoch, %origins, %block_epoch, %span_meta, %plan, %carry, %logits, %bmax, %top_ids, %top_scores = buffer.assume.noalias %epoch_arg, %origins_arg, %block_epoch_arg, %span_meta_arg, %plan_arg, %carry_arg, %logits_arg, %bmax_arg, %top_ids_arg, %top_scores_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth_bm = config.get @flash_next.draft_depth : index
   %packet_capacity = config.get @qwen38.packet_capacity : index
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index
   %c15 = index.constant 15 : index %c16 = index.constant 16 : index %c17 = index.constant 17 : index
@@ -774,7 +776,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16_bmax(%live_masked: index) {
   %c9999 = index.constant 9999 : index
   %c98304 = index.constant 98304 : index %c149728 = index.constant 149728 : index
   %c248044 = index.constant 248044 : index %c248077 = index.constant 248077 : index %c248319 = index.constant 248319 : index
-  %max_masked = index.mul %max_spans, %c15 : index
+  %max_masked = index.mul %max_spans, %max_depth_bm : index
   %max_masked_m1 = index.sub %max_masked, %c1 : index
   %row = kernel.workgroup.id<x> : index
   %wave_r = kernel.subgroup.id : index %wave = index.assume %wave_r [range(%wave_r, 0, 7)] : index
@@ -786,7 +788,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_topk16_bmax(%live_masked: index) {
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
   %mper_v = index.cast %mper_w : i32 to index
-  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, %max_depth_bm)] : index
   %total = index.mul %scnt, %m_per : index
   %live = index.cmp ult, %row, %total : index
   // Compact 1,104 B LDS: 128 hi + 128 lo + 17 chosen 32-col block IDs!
@@ -987,7 +989,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
   %mper_v = index.cast %mper_w : i32 to index
-  %m_per = index.assume %mper_v [range(%mper_v, 1, 15)] : index
+  %m_per = index.assume %mper_v [range(%mper_v, 1, %max_depth)] : index
   %live = index.cmp ult, %s, %scnt : index
   %is_t0 = index.cmp eq, %thread, %c0 : index
   %lds64 = index.constant 64 : offset
@@ -999,7 +1001,7 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
     %cand = index.div %thread, %c8 : index
     %part = index.rem %thread, %c8 : index
     %part0 = index.cmp eq, %part, %c0 : index
-    %max_masked = index.mul %max_spans, %c15 : index
+    %max_masked = index.mul %max_spans, %max_depth : index
     %smeta = buffer.view %span_meta[%origin] : buffer -> view<[%max_spans]x4xi32>
     %orig_v = buffer.view %origins[%origin] : buffer -> view<[%max_spans]x3xi32>
     %tid_v = buffer.view %top_ids[%origin] : buffer -> view<[%max_masked]x16xi32>

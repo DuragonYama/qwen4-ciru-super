@@ -1228,7 +1228,9 @@ kernel.def @dflash_prepare_blocks() {
   %c8 = index.constant 8 : index
   %c15 = index.constant 15 : index
   %c16 = index.constant 16 : index
-  %max_tokens = index.mul %max_spans, %c16 : index
+  %can_b16_cap = index.cmp uge, %max_depth, %c15 : index
+  %blk_cap = scf.select %can_b16_cap, %c16, %c8 : index
+  %max_tokens = index.mul %max_spans, %blk_cap : index
   %origin = index.constant 0 : offset
   %desc_origin = index.constant 12 : offset
   %dheader = buffer.view %draft[%origin] : buffer -> view<3xi32>
@@ -1332,13 +1334,16 @@ kernel.def target(@dflash_wave32) @dflash_extract_masked(%live_masked: index) {
 } launch(%block_epoch_arg: buffer, %head_meta_arg: buffer, %normed_arg: buffer, %masked_epoch_arg: buffer, %masked_arg: buffer) {
   %block_epoch, %head_meta, %normed, %masked_epoch, %masked = buffer.assume.noalias %block_epoch_arg, %head_meta_arg, %normed_arg, %masked_epoch_arg, %masked_arg : buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth = config.get @flash_next.draft_depth : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
   %c15 = index.constant 15 : index
   %c16 = index.constant 16 : index
-  %max_blocks = index.mul %max_spans, %c16 : index
-  %max_masked = index.mul %max_spans, %c15 : index
+  %can_b16_cap = index.cmp uge, %max_depth, %c15 : index
+  %blk_cap = scf.select %can_b16_cap, %c16, %c8 : index
+  %max_blocks = index.mul %max_spans, %blk_cap : index
+  %max_masked = index.mul %max_spans, %max_depth : index
   %origin = index.constant 0 : offset
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
   %hmeta = buffer.view %head_meta[%origin] : buffer -> view<3xi32>
@@ -1348,9 +1353,9 @@ kernel.def target(@dflash_wave32) @dflash_extract_masked(%live_masked: index) {
   %spans_val = index.cast %spans_word : i32 to index
   %spans = index.assume %spans_val [range(%spans_val, 0, %max_spans)] : index
   %bsize_val = index.cast %bsize_word : i32 to index
-  %bsize = index.assume %bsize_val [range(%bsize_val, 8, 16)] : index
+  %bsize = index.assume %bsize_val [range(%bsize_val, 8, %blk_cap)] : index
   %mper_val = index.cast %mper_word : i32 to index
-  %m_per = index.assume %mper_val [range(%mper_val, 1, 15)] : index
+  %m_per = index.assume %mper_val [range(%mper_val, 1, %max_depth)] : index
   %total = index.mul %spans, %m_per : index
   %first = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index

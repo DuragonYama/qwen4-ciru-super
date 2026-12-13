@@ -88,6 +88,7 @@ command.decl @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: in
 command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, %w_ctx: buffer, %embedding_parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %target_tokens: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %results: buffer) {
   %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth = config.get @flash_next.draft_depth : index
   %target_capacity = config.get @flash_next.epoch_capacity : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -99,8 +100,10 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %c16 = index.constant 16 : index
   %c31 = index.constant 31 : index
   %c32 = index.constant 32 : index
-  %max_blocks = index.mul %max_spans, %c16 : index
-  %max_masked = index.mul %max_spans, %c15 : index
+  %can_b16_d = index.cmp uge, %max_depth, %c15 : index
+  %blk_per_span = scf.select %can_b16_d, %c16, %c8 : index
+  %max_blocks = index.mul %max_spans, %blk_per_span : index
+  %max_masked = index.mul %max_spans, %max_depth : index
   // 1. Prepare proposing spans + 1-pass prompt lookup (verbatim >2k recall copy)
   %header_bytes = index.constant 12 : offset
   %desc_stride = index.constant 24 : offset
@@ -141,19 +144,18 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %lookup_summaries = buffer.alloca<global> align(16) %lsum_bytes : buffer
   %lookup_selected = buffer.alloca<global> align(16) %ls_bytes : buffer
   kernel.launch @qwen38_mtp_proposal_prepare(%mixed_inputs, %target_capacity, %max_spans, %epoch, %target_tokens, %draft, %origins, %ids) : (index, index, index, buffer, buffer, buffer, buffer, buffer)
-  // For single-span proposal_m1 (max_spans == 1), skip GPU->Host readback of %init_owners:
-  // lookup_prep_query initializes inactive slot 0 with minimum=65 so lookup_scan exits in 0 cycles!
-  %is_m1_prop = index.cmp eq, %max_spans, %c1 : index
-  %init_owners = scf.if %is_m1_prop -> (index) {
-    scf.yield %c1 : index
+  // For compact buckets (max_spans <= 4: proposal_m1, c=2, c=4), skip GPU->Host readback #1:
+  // lookup_prep_query marks every slot >= count with minimum=65 so lookup_scan exits in 1 load!
+  %c4_prop = index.constant 4 : index
+  %use_fused_sp = index.cmp ule, %max_spans, %c4_prop : index
+  %init_owners = scf.if %use_fused_sp -> (index) {
+    scf.yield %max_spans : index
   } else {
     %io = func.call readonly @flash_next_span_count(%draft) : (buffer) -> (index)
     scf.yield %io : index
   }
   kernel.launch @flash_next_lookup_prep_query[%init_owners](%c0, %epoch, %draft, %origins, %target_tokens, %rows, %cache, %lookup_params, %lookup_query) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @flash_next_lookup_scan[%init_owners](%rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
-  %c4_prop = index.constant 4 : index
-  %use_fused_sp = index.cmp ule, %max_spans, %c4_prop : index
   scf.if %use_fused_sp {
     kernel.launch @flash_next_lookup_select_publish[%c0](%c0, %epoch, %rows, %cache, %lookup_params, %lookup_query, %lookup_bits, %lookup_summaries, %lookup_selected, %draft, %origins, %ids, %lookup_plan, %target_tokens, %lookup_moves, %lookup_gate) : [index](index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
@@ -235,8 +237,6 @@ command.def public @flash_next_dflash_propose_q4k() launch(%parameters: buffer, 
   %k_f32 = buffer.alloca<global> align(256) %k_f32_bytes : buffer
   %attn_out = buffer.alloca<global> align(256) %q_bf_bytes : buffer
   %o_proj = buffer.alloca<global> align(256) %h_bf_bytes : buffer
-  %ffn_gate = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
-  %ffn_up = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
   %ffn_mid = buffer.alloca<global> align(256) %ffn_bf_bytes : buffer
   %pacc = buffer.alloca<global> align(256) %pacc_bytes : buffer
   %pml = buffer.alloca<global> align(256) %pml_bytes : buffer

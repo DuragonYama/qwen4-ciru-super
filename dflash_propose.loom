@@ -80,6 +80,7 @@ command.decl @dflash_project_q8(%live_rows: index, %capacity: index, %inputs: in
 command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_ctx: buffer, %embedding_parameters: buffer, %vocabulary_parameters: buffer, %epoch: buffer, %target_tokens: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %results: buffer) {
   %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth = config.get @flash_next.draft_depth : index
   %target_capacity = config.get @flash_next.epoch_capacity : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -91,8 +92,10 @@ command.def public @flash_next_dflash_propose() launch(%parameters: buffer, %w_c
   %c16 = index.constant 16 : index
   %c31 = index.constant 31 : index
   %c32 = index.constant 32 : index
-  %max_blocks = index.mul %max_spans, %c16 : index
-  %max_masked = index.mul %max_spans, %c15 : index
+  %can_b16_d = index.cmp uge, %max_depth, %c15 : index
+  %blk_per_span = scf.select %can_b16_d, %c16, %c8 : index
+  %max_blocks = index.mul %max_spans, %blk_per_span : index
+  %max_masked = index.mul %max_spans, %max_depth : index
   // 1. Prepare proposing spans + 1-pass prompt lookup (verbatim >2k recall copy)
   %header_bytes = index.constant 12 : offset
   %desc_stride = index.constant 24 : offset

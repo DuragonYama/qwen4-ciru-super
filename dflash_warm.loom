@@ -56,16 +56,6 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
   %info_stride = index.constant 16 : offset
   %info_bytes = index.scale %tokens, %info_stride : index, offset -> offset
   %tail_info = buffer.alloca<global> align(16) %info_bytes : buffer
-  // 1 & 2. Overlap independent warm_plan with paged token history & draft vocab update
-  command.concurrent {
-    command.serial {
-      kernel.launch @flash_next_mtp_compact(%accepted, %epoch, %origins) : (buffer, buffer, buffer)
-      kernel.launch @flash_next_mtp_ids(%epoch, %origins, %target_tokens, %ids, %rows, %cache) : (buffer, buffer, buffer, buffer, buffer, buffer)
-      kernel.launch @dflash_vocab_update(%epoch, %ids, %carry) : (buffer, buffer, buffer)
-    }
-    kernel.launch @dflash_warm_plan(%accepted, %target_tokens, %tail_epoch, %tail_info) : (buffer, buffer, buffer, buffer)
-  }
-  %tail_count = func.call readonly @flash_next_token_count(%tail_epoch, %tokens) : (buffer, index) -> (index)
   %feat_stride = index.constant 20480 : offset
   %hidden_stride = index.constant 4096 : offset
   %kv_stride = index.constant 512 : offset
@@ -74,36 +64,17 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
   %kv_bytes = index.scale %tokens, %kv_stride : index, offset -> offset
   %fc_out = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %enc_normed = buffer.alloca<global> align(256) %hidden_bytes : buffer
-  // 3. fc (10240 -> 2048) + enc.output_norm (encoder-only root %w_enc)
-  // For decode warm_le4 (tokens <= 16), compile-time erase %compact_feat & @dflash_warm_gather
-  // via direct tail_info[row,0] indexing inside 1-pass zero-dup 4-wave K-split WMMA!
   %w_fc = command.parameter %w_enc, "fc.weight" : view<2048x320x34xi8>
   %w_enc_norm = command.parameter %w_enc, "enc.output_norm.weight" : view<2048xf32>
   %d_feat = index.constant 10240 : index
   %d_hid = index.constant 2048 : index
   %d_kv = index.constant 256 : index
   %c0 = index.constant 0 : index
-  %c16_fc = index.constant 16 : index
-  %can_mat_fc = index.cmp ugt, %tokens, %c16_fc : index
-  scf.if %can_mat_fc {
-    %use_mat_fc = index.cmp ugt, %tail_count, %c16_fc : index
-    %fc_gather_rows = scf.select %use_mat_fc, %tail_count, %c0 : index
-    %fc_fused_rows = scf.select %use_mat_fc, %c0, %tail_count : index
-    %compact_feat = buffer.alloca<global> align(256) %feat_bytes : buffer
-    kernel.launch @dflash_warm_gather[%fc_gather_rows](%tail_epoch, %tail_info, %target_residual, %compact_feat) : [index](buffer, buffer, buffer, buffer)
-    command.concurrent {
-      kernel.launch @dflash_warm_fc_wmma_m16[%fc_fused_rows](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
-      command.launch @dflash_project_q8[%fc_gather_rows, %tokens, %d_feat, %d_hid](%tail_epoch, %compact_feat, %w_fc, %fc_out) : [index, index, index, index](buffer, buffer, view<2048x320x34xi8>, buffer)
-    }
-  } else {
-    kernel.launch @dflash_warm_fc_wmma_m16[%tail_count](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
-  }
-  kernel.launch @dflash_rmsnorm_bf16[%tail_count](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2048xf32>, buffer)
-  // 4. All 5 draft layers run concurrently: shared read-only %enc_normed, disjoint scratch & %carry[layer] slices!
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
+  %c16_fc = index.constant 16 : index
   %k_buf0 = buffer.alloca<global> align(256) %kv_bytes : buffer
   %v_buf0 = buffer.alloca<global> align(256) %kv_bytes : buffer
   %k_buf1 = buffer.alloca<global> align(256) %kv_bytes : buffer
@@ -129,41 +100,99 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
   %w_k4 = command.parameter %w_ctx, "blk.{}.attn_k.weight"[%c4] : view<256x64x34xi8>
   %w_v4 = command.parameter %w_ctx, "blk.{}.attn_v.weight"[%c4] : view<256x64x34xi8>
   %w_kn4 = command.parameter %w_ctx, "blk.{}.attn_k_norm.weight"[%c4] : view<128xf32>
-  command.concurrent {
-    command.serial {
-      command.concurrent {
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k0, %k_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v0, %v_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+  %can_mat_fc = index.cmp ugt, %tokens, %c16_fc : index
+  scf.if %can_mat_fc {
+    // 1 & 2. Overlap independent warm_plan with paged token history & draft vocab update
+    command.concurrent {
+      command.serial {
+        kernel.launch @flash_next_mtp_compact(%accepted, %epoch, %origins) : (buffer, buffer, buffer)
+        kernel.launch @flash_next_mtp_ids(%epoch, %origins, %target_tokens, %ids, %rows, %cache) : (buffer, buffer, buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_vocab_update(%epoch, %ids, %carry) : (buffer, buffer, buffer)
       }
-      kernel.launch @dflash_ring_kv_store[%tail_count](%c0, %tail_epoch, %tail_info, %k_buf0, %v_buf0, %w_kn0, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_warm_plan(%accepted, %target_tokens, %tail_epoch, %tail_info) : (buffer, buffer, buffer, buffer)
     }
-    command.serial {
-      command.concurrent {
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k1, %k_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v1, %v_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-      }
-      kernel.launch @dflash_ring_kv_store[%tail_count](%c1, %tail_epoch, %tail_info, %k_buf1, %v_buf1, %w_kn1, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+    %tail_count = func.call readonly @flash_next_token_count(%tail_epoch, %tokens) : (buffer, index) -> (index)
+    %use_mat_fc = index.cmp ugt, %tail_count, %c16_fc : index
+    %fc_gather_rows = scf.select %use_mat_fc, %tail_count, %c0 : index
+    %fc_fused_rows = scf.select %use_mat_fc, %c0, %tail_count : index
+    %compact_feat = buffer.alloca<global> align(256) %feat_bytes : buffer
+    kernel.launch @dflash_warm_gather[%fc_gather_rows](%tail_epoch, %tail_info, %target_residual, %compact_feat) : [index](buffer, buffer, buffer, buffer)
+    command.concurrent {
+      kernel.launch @dflash_warm_fc_wmma_m16[%fc_fused_rows](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+      command.launch @dflash_project_q8[%fc_gather_rows, %tokens, %d_feat, %d_hid](%tail_epoch, %compact_feat, %w_fc, %fc_out) : [index, index, index, index](buffer, buffer, view<2048x320x34xi8>, buffer)
     }
-    command.serial {
-      command.concurrent {
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k2, %k_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v2, %v_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+    kernel.launch @dflash_rmsnorm_bf16[%tail_count](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2048xf32>, buffer)
+    command.concurrent {
+      command.serial {
+        command.concurrent {
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k0, %k_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v0, %v_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+        kernel.launch @dflash_ring_kv_store[%tail_count](%c0, %tail_epoch, %tail_info, %k_buf0, %v_buf0, %w_kn0, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
       }
-      kernel.launch @dflash_ring_kv_store[%tail_count](%c2, %tail_epoch, %tail_info, %k_buf2, %v_buf2, %w_kn2, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      command.serial {
+        command.concurrent {
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k1, %k_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v1, %v_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+        kernel.launch @dflash_ring_kv_store[%tail_count](%c1, %tail_epoch, %tail_info, %k_buf1, %v_buf1, %w_kn1, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      }
+      command.serial {
+        command.concurrent {
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k2, %k_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v2, %v_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+        kernel.launch @dflash_ring_kv_store[%tail_count](%c2, %tail_epoch, %tail_info, %k_buf2, %v_buf2, %w_kn2, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      }
+      command.serial {
+        command.concurrent {
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k3, %k_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v3, %v_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+        kernel.launch @dflash_ring_kv_store[%tail_count](%c3, %tail_epoch, %tail_info, %k_buf3, %v_buf3, %w_kn3, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      }
+      command.serial {
+        command.concurrent {
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k4, %k_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v4, %v_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+        kernel.launch @dflash_ring_kv_store[%tail_count](%c4, %tail_epoch, %tail_info, %k_buf4, %v_buf4, %w_kn4, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      }
     }
-    command.serial {
-      command.concurrent {
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k3, %k_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v3, %v_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+  } else {
+    // Zero-readback compact decode warm (tokens <= 16: c=1, c=2, c=4):
+    // Eliminates the mid-stage GPU->Host %tail_count readback stall completely AND overlaps
+    // mtp_compact/mtp_ids/vocab_update behind fc_wmma_m16 -> rmsnorm_bf16 -> 5x(k/v) (disjoint buffers)!
+    command.concurrent {
+      command.serial {
+        kernel.launch @flash_next_mtp_compact(%accepted, %epoch, %origins) : (buffer, buffer, buffer)
+        kernel.launch @flash_next_mtp_ids(%epoch, %origins, %target_tokens, %ids, %rows, %cache) : (buffer, buffer, buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_vocab_update(%epoch, %ids, %carry) : (buffer, buffer, buffer)
       }
-      kernel.launch @dflash_ring_kv_store[%tail_count](%c3, %tail_epoch, %tail_info, %k_buf3, %v_buf3, %w_kn3, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      command.serial {
+        kernel.launch @dflash_warm_plan(%accepted, %target_tokens, %tail_epoch, %tail_info) : (buffer, buffer, buffer, buffer)
+        kernel.launch @dflash_warm_fc_wmma_m16[%tokens](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+        kernel.launch @dflash_rmsnorm_bf16[%tokens](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2048xf32>, buffer)
+        command.concurrent {
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k0, %k_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v0, %v_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k1, %k_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v1, %v_buf1) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k2, %k_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v2, %v_buf2) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k3, %k_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v3, %v_buf3) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k4, %k_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+          command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v4, %v_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
+        }
+      }
     }
-    command.serial {
-      command.concurrent {
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k4, %k_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-        command.launch @dflash_project_q8[%tail_count, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_v4, %v_buf4) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
-      }
-      kernel.launch @dflash_ring_kv_store[%tail_count](%c4, %tail_epoch, %tail_info, %k_buf4, %v_buf4, %w_kn4, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+    command.concurrent {
+      kernel.launch @dflash_ring_kv_store[%tokens](%c0, %tail_epoch, %tail_info, %k_buf0, %v_buf0, %w_kn0, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_ring_kv_store[%tokens](%c1, %tail_epoch, %tail_info, %k_buf1, %v_buf1, %w_kn1, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_ring_kv_store[%tokens](%c2, %tail_epoch, %tail_info, %k_buf2, %v_buf2, %w_kn2, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_ring_kv_store[%tokens](%c3, %tail_epoch, %tail_info, %k_buf3, %v_buf3, %w_kn3, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
+      kernel.launch @dflash_ring_kv_store[%tokens](%c4, %tail_epoch, %tail_info, %k_buf4, %v_buf4, %w_kn4, %carry) : [index](index, buffer, buffer, buffer, buffer, view<128xf32>, buffer)
     }
   }
   command.return

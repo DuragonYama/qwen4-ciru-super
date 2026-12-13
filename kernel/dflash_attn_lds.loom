@@ -12,6 +12,7 @@
 // ZERO page-table lookups per key!
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+config.decl @flash_next.draft_depth : %value: index where [range(%value, 1, 15)]
 
 amdgpu.target<gfx11-generic> @dflash_attn_wave32 {subgroup_size = 32}
 
@@ -67,9 +68,13 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: inde
 } launch(%layer_arg: index, %block_epoch_arg: buffer, %span_meta_arg: buffer, %q_arg: buffer, %bk_arg: buffer, %bv_arg: buffer, %carry_arg: buffer, %pacc_arg: buffer, %pml_arg: buffer) {
   %block_epoch, %span_meta, %q_buf, %bk_buf, %bv_buf, %carry, %pacc, %pml = buffer.assume.noalias %block_epoch_arg, %span_meta_arg, %q_arg, %bk_arg, %bv_arg, %carry_arg, %pacc_arg, %pml_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth_s = config.get @flash_next.draft_depth : index
   %c8 = index.constant 8 : index
+  %c15_cap = index.constant 15 : index
   %c16_cap = index.constant 16 : index
-  %max_tokens = index.mul %max_spans, %c16_cap : index
+  %can_b16_s = index.cmp uge, %max_depth_s, %c15_cap : index
+  %blk_cap_s = scf.select %can_b16_s, %c16_cap, %c8 : index
+  %max_tokens = index.mul %max_spans, %blk_cap_s : index
   %layer = index.assume %layer_arg [range(%layer_arg, 0, 4)] : index
   %wg_x = kernel.workgroup.id<x> : index
   %kh = kernel.workgroup.id<y> : index
@@ -103,7 +108,7 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_split(%live_halves: inde
   %scnt_v = index.cast %scnt_w : i32 to index
   %scnt = index.assume %scnt_v [range(%scnt_v, 0, %max_spans)] : index
   %bsize_v = index.cast %bsize_w : i32 to index
-  %bsize = index.assume %bsize_v [range(%bsize_v, 8, 16)] : index
+  %bsize = index.assume %bsize_v [range(%bsize_v, 8, %blk_cap_s)] : index
   %nhalves = index.div %bsize, %c8 : index
   %span = index.div %wg_x, %nhalves : index
   %half_idx = index.rem %wg_x, %nhalves : index
@@ -327,8 +332,13 @@ kernel.def target(@dflash_attn_wave32) @dflash_attn_lds_combine(%live_tokens: in
 } launch(%block_epoch_arg: buffer, %pacc_arg: buffer, %pml_arg: buffer, %out_arg: buffer) {
   %block_epoch, %pacc, %pml, %out = buffer.assume.noalias %block_epoch_arg, %pacc_arg, %pml_arg, %out_arg : buffer, buffer, buffer, buffer
   %max_spans = config.get @flash_next.token_count : index
+  %max_depth_c = config.get @flash_next.draft_depth : index
+  %c8_cap_c = index.constant 8 : index
+  %c15_cap_c = index.constant 15 : index
   %c16_cap = index.constant 16 : index
-  %max_tokens = index.mul %max_spans, %c16_cap : index
+  %can_b16_c = index.cmp uge, %max_depth_c, %c15_cap_c : index
+  %blk_cap_c = scf.select %can_b16_c, %c16_cap, %c8_cap_c : index
+  %max_tokens = index.mul %max_spans, %blk_cap_c : index
   %origin = index.constant 0 : offset
   %bheader = buffer.view %block_epoch[%origin] : buffer -> view<3xi32>
   %end_w = view.load %bheader[0] : view<3xi32> -> i32
