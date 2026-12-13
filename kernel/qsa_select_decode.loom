@@ -952,7 +952,8 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rt_0 = index.sub %tok_0, %span_begin : index
           %pos_0 = index.add %first, %rt_0 : index
           %vv_0 = index.add %pos_0, %c1 : index
-          %vis_0 = index.assume %vv_0 [range(%vv_0, 1, %capacity)] : index
+          %vv_0_s = scf.select %lq_0, %vv_0, %c1 : index
+          %vis_0 = index.assume %vv_0_s [range(%vv_0_s, 1, %capacity)] : index
           %qcv_0 = index.div %vis_0, %c4 : index
           %qc_0 = index.assume %qcv_0 [range(%qcv_0, 0, %blocks)] : index
           %qs_0 = index.cmp ugt, %qc_0, %budget : index
@@ -966,7 +967,8 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rt_1 = index.sub %tok_1, %span_begin : index
           %pos_1 = index.add %first, %rt_1 : index
           %vv_1 = index.add %pos_1, %c1 : index
-          %vis_1 = index.assume %vv_1 [range(%vv_1, 1, %capacity)] : index
+          %vv_1_s = scf.select %lq_1, %vv_1, %c1 : index
+          %vis_1 = index.assume %vv_1_s [range(%vv_1_s, 1, %capacity)] : index
           %qcv_1 = index.div %vis_1, %c4 : index
           %qc_1 = index.assume %qcv_1 [range(%qcv_1, 0, %blocks)] : index
           %qs_1 = index.cmp ugt, %qc_1, %budget : index
@@ -980,7 +982,8 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rt_2 = index.sub %tok_2, %span_begin : index
           %pos_2 = index.add %first, %rt_2 : index
           %vv_2 = index.add %pos_2, %c1 : index
-          %vis_2 = index.assume %vv_2 [range(%vv_2, 1, %capacity)] : index
+          %vv_2_s = scf.select %lq_2, %vv_2, %c1 : index
+          %vis_2 = index.assume %vv_2_s [range(%vv_2_s, 1, %capacity)] : index
           %qcv_2 = index.div %vis_2, %c4 : index
           %qc_2 = index.assume %qcv_2 [range(%qcv_2, 0, %blocks)] : index
           %qs_2 = index.cmp ugt, %qc_2, %budget : index
@@ -994,7 +997,8 @@ kernel.def target(@qsa_sel_v2_w32) @qsa_score_dec_v2(%tile_rows_arg: index) {
           %rt_3 = index.sub %tok_3, %span_begin : index
           %pos_3 = index.add %first, %rt_3 : index
           %vv_3 = index.add %pos_3, %c1 : index
-          %vis_3 = index.assume %vv_3 [range(%vv_3, 1, %capacity)] : index
+          %vv_3_s = scf.select %lq_3, %vv_3, %c1 : index
+          %vis_3 = index.assume %vv_3_s [range(%vv_3_s, 1, %capacity)] : index
           %qcv_3 = index.div %vis_3, %c4 : index
           %qc_3 = index.assume %qcv_3 [range(%qcv_3, 0, %blocks)] : index
           %qs_3 = index.cmp ugt, %qc_3, %budget : index

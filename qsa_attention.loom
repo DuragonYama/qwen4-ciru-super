@@ -341,7 +341,9 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
   %is_dot_stage = index.cmp ne, %dot_packet, %empty_count : index
   %c8_dp_q = index.constant 8 : index
   %dp_ge8_q = index.cmp uge, %dot_packet, %c8_dp_q : index
-  %narrow_score_limit = index.constant 128 : index
+  %c64_nsl = index.constant 64 : index
+  %c128_nsl = index.constant 128 : index
+  %narrow_score_limit = scf.select %dp_ge8_q, %c128_nsl, %c64_nsl : index
   %small_cap = index.cmp ule, %tokens, %narrow_score_limit : index
   %stage_is_narrow = scalar.ori %is_dot_stage, %small_cap : i1
   // 8-block group-max scratch for narrow decode/verify (<=64 rows: 8*ctx; M=65..128: 16*ctx):

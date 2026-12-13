@@ -650,7 +650,7 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %sp_is_m64 = scalar.cmpi eq, %sp_ver, %verify_m64 : i32
   %sp_is_m128_0 = scalar.cmpi eq, %sp_ver, %verify_m128 : i32
   %sp_is_m128 = scalar.andi %sp_is_m128_0, %vm128_rec : i1
-  %sp_down_m96_0 = scalar.andi %sp_is_m128, %tok_le96 : i1
+  %sp_down_m96_0 = scalar.andi %sp_is_m128, %span_le24 : i1
   %sp_down_m96 = scalar.andi %sp_down_m96_0, %vm96_rec : i1
   %sp_ver_eff = scf.select %sp_down_m96, %verify_m96, %sp_ver : i32
   %sp_down_p24_0 = scalar.andi %sp_is_m128, %span_le24 : i1
