@@ -460,11 +460,12 @@ func.def @m64_bucket_handles_origin(%state: buffer) -> (offset) {
   func.return %origin : offset
 }
 
-// Compact cohort-matched DFlash2 proposal handles (provider bytes 168..183):
+// Compact cohort-matched DFlash2 proposal handles (provider bytes 168..187):
 //   [0] byte 168: dfl_prop_c2  (cap <= 2,  depth <= 7 -> max_blocks=16,  max_masked=14; pure m16 + 0-readback!)
 //   [1] byte 172: dfl_prop_c4  (cap <= 4,  depth <= 3 -> max_blocks=32,  max_masked=12; pure head_m16 + 0-readback!)
 //   [2] byte 176: dfl_prop_c8  (cap <= 8,  depth <= 3 -> max_blocks=64,  max_masked=24; erases head_m64!)
 //   [3] byte 180: dfl_prop_c16 (cap <= 16, depth <= 3 -> max_blocks=128, max_masked=48; 3.4x smaller scratch!)
+//   [4] byte 184: dfl_prop_c32 (cap <= 32, depth <= 1 -> max_blocks=256, max_masked=32; erases head_m64, -83% scratch!)
 func.def @dfl_prop_handles_origin(%state: buffer) -> (offset) {
   %packet_capacity, %provider = func.call @qwen38.control_context(%state) : (buffer) -> (i64, offset)
   %slot = index.constant 168 : offset
@@ -909,19 +910,22 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
         func.call @config_i64(%pm1_dfl, %draft_depth_key, %neural_depth) : (i32, buffer, i64)
         func.call @config_i64(%pm1_dfl, %epoch_capacity_key, %packet_capacity) : (i32, buffer, i64)
         view.store %pm1_dfl, %pm1_slot[0] : i32, view<1xi32>
-        // Compact cohort-matched DFlash2 proposal buckets (c=2 w=8, c=4/8/16 w=4):
+        // Compact cohort-matched DFlash2 proposal buckets (c=2 w=8, c=4/8/16 w=4, c=32 w=2):
         // tighten max_blocks & max_masked via draft_depth, erase dead m64/m32 launches,
-        // skip readback #1 on c<=4, and shrink transient scratch 3.4x-16.5x!
+        // skip readback #1 on compact buckets, and shrink transient scratch 3.4x-16.5x!
+        %c1_dp = scalar.constant 1 : i64
         %c2_dp = scalar.constant 2 : i64
         %c3_dp = scalar.constant 3 : i64
         %c4_dp = scalar.constant 4 : i64
         %c7_dp = scalar.constant 7 : i64
         %c8_dp = scalar.constant 8 : i64
         %c16_dp = scalar.constant 16 : i64
+        %c32_dp = scalar.constant 32 : i64
         %dp_origin = func.call @dfl_prop_handles_origin(%state) : (buffer) -> (offset)
-        %dp_words = buffer.view %state[%dp_origin] : buffer -> view<4xi32>
+        %dp_words = buffer.view %state[%dp_origin] : buffer -> view<5xi32>
         %d_c2 = scalar.minui %neural_depth, %c7_dp : i64
         %d_c4 = scalar.minui %neural_depth, %c3_dp : i64
+        %d_c32 = scalar.minui %neural_depth, %c1_dp : i64
         %need_dc2 = scalar.cmpi uge, %prop_cap, %c2_dp : i64
         %dc2_h = scf.if %need_dc2 -> (i32) {
           %cap2 = scalar.minui %prop_cap, %c2_dp : i64
@@ -962,10 +966,21 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
         } else {
           scf.yield %c0_i32 : i32
         }
-        view.store %dc2_h, %dp_words[0] : i32, view<4xi32>
-        view.store %dc4_h, %dp_words[1] : i32, view<4xi32>
-        view.store %dc8_h, %dp_words[2] : i32, view<4xi32>
-        view.store %dc16_h, %dp_words[3] : i32, view<4xi32>
+        %need_dc32 = scalar.cmpi ugt, %prop_cap, %c16_dp : i64
+        %dc32_h = scf.if %need_dc32 -> (i32) {
+          %cap32 = scalar.minui %prop_cap, %c32_dp : i64
+          %s32 = func.call @declare_stage(%proposal_root, %cap32, %cap32, %context, %pool, %proposal_vocab_src, %draft_source, %prop_sidecar, %prop_target_roots, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+          func.call @config_i64(%s32, %draft_depth_key, %d_c32) : (i32, buffer, i64)
+          func.call @config_i64(%s32, %epoch_capacity_key, %packet_capacity) : (i32, buffer, i64)
+          scf.yield %s32 : i32
+        } else {
+          scf.yield %c0_i32 : i32
+        }
+        view.store %dc2_h, %dp_words[0] : i32, view<5xi32>
+        view.store %dc4_h, %dp_words[1] : i32, view<5xi32>
+        view.store %dc8_h, %dp_words[2] : i32, view<5xi32>
+        view.store %dc16_h, %dp_words[3] : i32, view<5xi32>
+        view.store %dc32_h, %dp_words[4] : i32, view<5xi32>
       }
       %c16_wcap = scalar.constant 16 : i64
       %wl4_tok = scalar.minui %tokens, %c16_wcap : i64
@@ -1082,29 +1097,33 @@ func.def @configure_cohort_widths(%state: buffer, %depth: i64, %proposal_capacit
   %ord_stages = buffer.view %state[%ord_origin] : buffer -> view<6xi32>
   %gen_prop_h = view.load %ord_stages[1] : view<6xi32> -> i32
   %dp_origin = func.call @dfl_prop_handles_origin(%state) : (buffer) -> (offset)
-  %dp_words = buffer.view %state[%dp_origin] : buffer -> view<4xi32>
-  %dc2_h = view.load %dp_words[0] : view<4xi32> -> i32
-  %dc4_h = view.load %dp_words[1] : view<4xi32> -> i32
-  %dc8_h = view.load %dp_words[2] : view<4xi32> -> i32
-  %dc16_h = view.load %dp_words[3] : view<4xi32> -> i32
+  %dp_words = buffer.view %state[%dp_origin] : buffer -> view<5xi32>
+  %dc2_h = view.load %dp_words[0] : view<5xi32> -> i32
+  %dc4_h = view.load %dp_words[1] : view<5xi32> -> i32
+  %dc8_h = view.load %dp_words[2] : view<5xi32> -> i32
+  %dc16_h = view.load %dp_words[3] : view<5xi32> -> i32
+  %dc32_h = view.load %dp_words[4] : view<5xi32> -> i32
   %c0_i32 = scalar.constant 0 : i32
   %has_dc2 = scalar.cmpi ne, %dc2_h, %c0_i32 : i32
   %has_dc4 = scalar.cmpi ne, %dc4_h, %c0_i32 : i32
   %has_dc8 = scalar.cmpi ne, %dc8_h, %c0_i32 : i32
   %has_dc16 = scalar.cmpi ne, %dc16_h, %c0_i32 : i32
+  %has_dc32 = scalar.cmpi ne, %dc32_h, %c0_i32 : i32
   %dfl_p2 = scf.select %has_dc2, %dc2_h, %gen_prop_h : i32
   %dfl_p4 = scf.select %has_dc4, %dc4_h, %gen_prop_h : i32
   %dfl_p8 = scf.select %has_dc8, %dc8_h, %gen_prop_h : i32
   %dfl_p16 = scf.select %has_dc16, %dc16_h, %gen_prop_h : i32
+  %dfl_p32 = scf.select %has_dc32, %dc32_h, %gen_prop_h : i32
   %prop_c2 = scf.select %is_dfl, %dfl_p2, %pl8_h : i32
   %prop_c4 = scf.select %is_dfl, %dfl_p4, %pl8_h : i32
   %prop_c8 = scf.select %is_dfl, %dfl_p8, %pl8_h : i32
   %prop_c16 = scf.select %is_dfl, %dfl_p16, %gen_prop_h : i32
+  %prop_c32 = scf.select %is_dfl, %dfl_p32, %gen_prop_h : i32
   %has_p2 = scalar.cmpi ne, %prop_c2, %c0_i32 : i32
   %has_p4 = scalar.cmpi ne, %prop_c4, %c0_i32 : i32
   %has_p8 = scalar.cmpi ne, %prop_c8, %c0_i32 : i32
   %has_p16 = scalar.cmpi ne, %prop_c16, %c0_i32 : i32
-  %has_gen_p = scalar.cmpi ne, %gen_prop_h, %c0_i32 : i32
+  %has_p32 = scalar.cmpi ne, %prop_c32, %c0_i32 : i32
   %has_vm = scalar.cmpi ne, %vm16_h, %c0_i32 : i32
   %has_vm32 = scalar.cmpi ne, %vm32_h, %c0_i32 : i32
   %has_vm64 = scalar.cmpi ne, %vm64_h, %c0_i32 : i32
@@ -1114,7 +1133,7 @@ func.def @configure_cohort_widths(%state: buffer, %depth: i64, %proposal_capacit
   %has_pair8_32 = scalar.andi %has_p8, %has_vm32 : i1
   %has_c16_pair = scalar.andi %has_p16, %has_vm32 : i1
   %has_c16_pair64 = scalar.andi %has_p16, %has_vm64 : i1
-  %has_c32_pair64 = scalar.andi %has_gen_p, %has_vm64 : i1
+  %has_c32_pair64 = scalar.andi %has_p32, %has_vm64 : i1
   // Level 1 (c=2): DFlash2 w=8 (M<=16 -> verify_m16, compact dfl_prop_c2), MTP w=4.
   %two_thresh = scf.select %is_dfl, %c5_i64, %c3_i64 : i64
   %shorten_two = scalar.cmpi ugt, %depth, %two_thresh : i64
@@ -1176,13 +1195,13 @@ func.def @configure_cohort_widths(%state: buffer, %depth: i64, %proposal_capacit
       func.call @qwen38.speculation_register_width(%state, %sixteen_owners, %sixteen_w) : (buffer, index, i32)
     }
   }
-  // Level 5 (c=32): DFlash2 & MTP w=2 (M<=64, spans<=32 -> verify_m64, full-capacity gen_prop_h!).
+  // Level 5 (c=32): DFlash2 & MTP w=2 (M<=64, spans<=32 -> verify_m64, compact dfl_prop_c32!).
   %shorten_thirtytwo = scalar.cmpi ugt, %depth, %c1_i64 : i64
   scf.if %shorten_thirtytwo {
     %thirtytwo_owners = index.constant 5 : index
     %anchor_and_one_32 = scalar.constant 2 : i32
     scf.if %has_c32_pair64 {
-      func.call @qwen38.speculation_register(%state, %thirtytwo_owners, %anchor_and_one_32, %gen_prop_h, %vm64_h) : (buffer, index, i32, i32, i32)
+      func.call @qwen38.speculation_register(%state, %thirtytwo_owners, %anchor_and_one_32, %prop_c32, %vm64_h) : (buffer, index, i32, i32, i32)
     } else {
       func.call @qwen38.speculation_register_width(%state, %thirtytwo_owners, %anchor_and_one_32) : (buffer, index, i32)
     }
@@ -1245,8 +1264,8 @@ func.def public @text_prepare_v2(%prefill: i64, %context: i64, %pool: i64, %rows
   // single_row (80..83), short_verify (84..87), wide_target/prefix (88..95),
   // spec_bucket handles (96..143: 12xi32 incl. verify_m32[9], verify_m32_pre[10], warm_m32[11]),
   // mixed wide_target/prefix (144..151), m64_bucket handles (152..163: verify_m64[0], verify_m64_pre[1], warm_m64[2]),
-  // 4B pad (164..167), dfl_prop handles (168..183: c2/c4/c8/c16) -> 184 (8B aligned).
-  %provider_bytes = index.constant 184 : offset
+  // 4B pad (164..167), dfl_prop handles (168..187: c2/c4/c8/c16/c32), 4B pad (188..191) -> 192 (8B aligned).
+  %provider_bytes = index.constant 192 : offset
   %state = func.call @qwen38.control_create(%packet_capacity, %span_budget, %context, %pool, %rows, %pins, %packed, %enabled, %use_dflash, %provider_bytes) : (i64, i64, i64, i64, i64, i64, i1, i1, i1, offset) -> (buffer)
   func.call @declare_packed_stages(%state, %false, %effective_prefill, %span_budget, %context, %pool, %model_source, %draft_source, %enabled, %depth, %proposal_capacity, %packet_capacity, %wide_enabled) : (buffer, i1, i64, i64, i64, i64, i32, i32, i1, i64, i64, i64, i1)
   %images = config.get @flash_next.image_inputs : i1

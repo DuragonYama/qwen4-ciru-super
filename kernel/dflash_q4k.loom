@@ -605,12 +605,20 @@ func.def inline @dflash_q4k_store8(%cap: index, %outputs: index, %ov: view<[%cap
 }
 
 // Dense Q4_K WMMA projection [end, inputs] bf16 x [outputs, inputs] Q4_K -> [end, outputs] bf16
+// Dispatches workgroups(ceil(live_rows/64), outputs/32, 1) so concurrent M-tiles for the same
+// output column group co-schedule together and hit L2/MALL on Q4_K weights (0.000-ULP!).
 kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %outputs: index) {
+  %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
   %groups = index.div %outputs, %c32 : index
-  %enabled = index.min %live_rows, %c1 : index
-  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%c32, %c1, %c1) : index
+  %pad = index.add %live_rows, %c63 : index
+  %mtiles = index.div %pad, %c64 : index
+  %nz = index.cmp ugt, %live_rows, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  kernel.launch.config workgroups(%gx, %groups, %c1) workgroup_size(%c32, %c1, %c1) : index
 } launch(%capacity_arg: index, %inputs_arg: index, %outputs_arg: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
@@ -626,7 +634,8 @@ kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %out
   %xv = buffer.view %x_lds[%o0] : buffer -> view<64x72xf16>
   %iv = buffer.view %input[%o0] : buffer -> view<[%cap]x[%inputs]xbf16>
   %ov = buffer.view %output[%o0] : buffer -> view<[%cap]x[%outputs]xbf16>
-  %wg = kernel.workgroup.id<x> : index
+  %wg_m = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
   %lane_raw = kernel.subgroup.lane.id : index
   %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
   %col_raw = index.madd %wg, %c32, %lane : index
@@ -644,7 +653,9 @@ kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %out
   %xr6 = index.add %xr0, %c48 : index
   %xr7 = index.add %xr0, %c56 : index
   %z8 = vector.splatf 0.0 : vector<8xf32>
-  scf.for %m_base = [%c0 to %end step %c64] {
+  %m_base = index.mul %wg_m, %c64 : index
+  %tile_live = index.cmp ult, %m_base, %end : index
+  scf.if %tile_live {
     %rem = index.sub %end, %m_base : index
     %chunk_live = index.min %rem, %c64 : index
     %is_le16 = index.cmp ule, %chunk_live, %c16 : index
@@ -664,6 +675,7 @@ kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %out
           %w0, %w1, %w2, %w3 = func.call @dflash_q4k_pg_deq4(%weight, %qs_base, %hdr, %pg) : (buffer, offset, vector<4xi32>, index) -> (vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>)
           %na0 = func.call @dflash_q4k_wmma4(%xv, %xr0, %w0, %w1, %w2, %w3, %pa0) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
           %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+          kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
           scf.yield %na0, %na1 : vector<8xf32>, vector<8xf32>
         }
         scf.yield %r0, %r1 : vector<8xf32>, vector<8xf32>
@@ -691,6 +703,7 @@ kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %out
             %na1 = func.call @dflash_q4k_wmma4(%xv, %xr1, %w0, %w1, %w2, %w3, %pa1) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
             %na2 = func.call @dflash_q4k_wmma4(%xv, %xr2, %w0, %w1, %w2, %w3, %pa2) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
             %na3 = func.call @dflash_q4k_wmma4(%xv, %xr3, %w0, %w1, %w2, %w3, %pa3) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
             scf.yield %na0, %na1, %na2, %na3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
           }
           scf.yield %r0, %r1, %r2, %r3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
@@ -724,6 +737,7 @@ kernel.def target(@dflash_q4k_wave32) @dflash_matrix_q4k(%live_rows: index, %out
             %na5 = func.call @dflash_q4k_wmma4(%xv, %xr5, %w0, %w1, %w2, %w3, %pa5) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
             %na6 = func.call @dflash_q4k_wmma4(%xv, %xr6, %w0, %w1, %w2, %w3, %pa6) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
             %na7 = func.call @dflash_q4k_wmma4(%xv, %xr7, %w0, %w1, %w2, %w3, %pa7) : (view<64x72xf16>, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+            kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
             scf.yield %na0, %na1, %na2, %na3, %na4, %na5, %na6, %na7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
           }
           scf.yield %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
@@ -784,13 +798,19 @@ func.def inline @dflash_q4k_swiglu_store8(%cap: index, %ov: view<[%cap]x6144xbf1
 }
 
 // Fused 2-wave Q4_K WMMA SwiGLU (2048 -> 6144): Wave 0 = gate, Wave 1 = up, sharing 9 KiB x_lds!
+// Dispatches workgroups(ceil(live_rows/64), outputs/32, 1) so concurrent M-tiles share Q4_K weights in L2/MALL (0.000-ULP!).
 kernel.def target(@dflash_q4k_wave32) @dflash_swiglu_wmma_q4k(%live_rows: index, %outputs: index) {
+  %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %groups = index.div %outputs, %c32 : index
-  %enabled = index.min %live_rows, %c1 : index
-  kernel.launch.config workgroups(%groups, %enabled, %c1) workgroup_size(%c64, %c1, %c1) : index
+  %pad = index.add %live_rows, %c63 : index
+  %mtiles = index.div %pad, %c64 : index
+  %nz = index.cmp ugt, %live_rows, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  kernel.launch.config workgroups(%gx, %groups, %c1) workgroup_size(%c64, %c1, %c1) : index
 } launch(%capacity_arg: index, %epoch_arg: buffer, %input_arg: buffer, %w_gate_arg: buffer, %w_up_arg: buffer, %output_arg: buffer) {
   %epoch, %input, %w_gate, %w_up, %output = buffer.assume.noalias %epoch_arg, %input_arg, %w_gate_arg, %w_up_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
   %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
@@ -806,7 +826,8 @@ kernel.def target(@dflash_q4k_wave32) @dflash_swiglu_wmma_q4k(%live_rows: index,
   %uv = buffer.view %x_lds[%o0] : buffer -> view<64x32xf32>
   %iv = buffer.view %input[%o0] : buffer -> view<[%cap]x[%inputs]xbf16>
   %ov = buffer.view %output[%o0] : buffer -> view<[%cap]x6144xbf16>
-  %wg = kernel.workgroup.id<x> : index
+  %wg_m = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
   %tid_raw = kernel.workitem.id<x> : index
   %tid = index.assume %tid_raw [range(%tid_raw, 0, 63)] : index
   %wave = kernel.subgroup.id : index
@@ -828,7 +849,9 @@ kernel.def target(@dflash_q4k_wave32) @dflash_swiglu_wmma_q4k(%live_rows: index,
   %xr6 = index.add %xr0, %c48 : index
   %xr7 = index.add %xr0, %c56 : index
   %z8 = vector.splatf 0.0 : vector<8xf32>
-  scf.for %m_base = [%c0 to %end step %c64] {
+  %m_base = index.mul %wg_m, %c64 : index
+  %tile_live = index.cmp ult, %m_base, %end : index
+  scf.if %tile_live {
     %rem = index.sub %end, %m_base : index
     %chunk_live = index.min %rem, %c64 : index
     %is_le16 = index.cmp ule, %chunk_live, %c16 : index
