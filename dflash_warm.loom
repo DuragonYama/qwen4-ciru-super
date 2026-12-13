@@ -34,6 +34,8 @@ kernel.decl @dflash_warm_gather(%tail_count: index) launch(%tail_epoch: buffer, 
 
 kernel.decl @dflash_warm_fc_wmma_m16(%live_rows: index) launch(%capacity: index, %tail_epoch: buffer, %tail_info: buffer, %residual: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @dflash_warm_fc_wmma_m64(%live_rows: index) launch(%capacity: index, %tail_epoch: buffer, %tail_info: buffer, %residual: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @dflash_rmsnorm_bf16(%max_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @dflash_ring_kv_store(%tail_count: index) launch(%layer: index, %tail_epoch: buffer, %tail_info: buffer, %k: buffer, %v: buffer, %k_norm: buffer, %carry: buffer)
@@ -100,7 +102,8 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
   %w_k4 = command.parameter %w_ctx, "blk.{}.attn_k.weight"[%c4] : view<256x64x34xi8>
   %w_v4 = command.parameter %w_ctx, "blk.{}.attn_v.weight"[%c4] : view<256x64x34xi8>
   %w_kn4 = command.parameter %w_ctx, "blk.{}.attn_k_norm.weight"[%c4] : view<128xf32>
-  %can_mat_fc = index.cmp ugt, %tokens, %c16_fc : index
+  %c64_fc = index.constant 64 : index
+  %can_mat_fc = index.cmp ugt, %tokens, %c64_fc : index
   scf.if %can_mat_fc {
     // 1 & 2. Overlap independent warm_plan with paged token history & draft vocab update
     command.concurrent {
@@ -160,9 +163,9 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
       }
     }
   } else {
-    // Zero-readback compact decode warm (tokens <= 16: c=1, c=2, c=4):
+    // Zero-readback compact decode warm (tokens <= 64: c=1, c=2, c=4, c=8, c=16, c=32):
     // Eliminates the mid-stage GPU->Host %tail_count readback stall completely AND overlaps
-    // mtp_compact/mtp_ids/vocab_update behind fc_wmma_m16 -> rmsnorm_bf16 -> 5x(k/v) (disjoint buffers)!
+    // mtp_compact/mtp_ids/vocab_update behind fc_wmma_{m16,m64} -> rmsnorm_bf16 -> 10x(k/v) (disjoint buffers)!
     command.concurrent {
       command.serial {
         kernel.launch @flash_next_mtp_compact(%accepted, %epoch, %origins) : (buffer, buffer, buffer)
@@ -171,7 +174,12 @@ command.def public @flash_next_dflash_warm() launch(%w_enc: buffer, %w_ctx: buff
       }
       command.serial {
         kernel.launch @dflash_warm_plan(%accepted, %target_tokens, %tail_epoch, %tail_info) : (buffer, buffer, buffer, buffer)
-        kernel.launch @dflash_warm_fc_wmma_m16[%tokens](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+        %use_fc_m64 = index.cmp ugt, %tokens, %c16_fc : index
+        scf.if %use_fc_m64 {
+          kernel.launch @dflash_warm_fc_wmma_m64[%tokens](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+        } else {
+          kernel.launch @dflash_warm_fc_wmma_m16[%tokens](%tokens, %tail_epoch, %tail_info, %target_residual, %w_fc, %fc_out) : [index](index, buffer, buffer, buffer, view<2048x320x34xi8>, buffer)
+        }
         kernel.launch @dflash_rmsnorm_bf16[%tokens](%tokens, %tail_epoch, %fc_out, %w_enc_norm, %enc_normed) : [index](index, buffer, buffer, view<2048xf32>, buffer)
         command.concurrent {
           command.launch @dflash_project_q8[%tokens, %tokens, %d_hid, %d_kv](%tail_epoch, %enc_normed, %w_k0, %k_buf0) : [index, index, index, index](buffer, buffer, view<256x64x34xi8>, buffer)
