@@ -6,35 +6,29 @@ High-throughput fork of the `.loom` inference program from [`ciruai/Qwen4-35B-A3
 
 ## Benchmarks (`lumi-strixhalo`, AMD Strix Halo `gfx1151` 128 GB, 120 W)
 
-Fresh back-to-back runs (`2026-12-13`, identical prompts, zero GPU contention) comparing Stock `ROCm/hrx-system` `0.3.0+ciru.1` + Stock Ciru MASTERCLASS v6.1 (`vision-dflash-1m-c8` for `c=1..8`, Stock's fastest 64K MTP `he-fast-c32*` for `c=16..32`) vs This Fork (`DuragonYama/qwen4-ciru-super` + `DuragonYama/hrx-system` `ciru-v61-main`, `incoai` Hybrid Q4_K DFlash2):
+Back-to-back runs (`2026-12-13`, exact preset-to-preset, unique per-lane prompts, zero GPU contention) comparing Stock `ROCm/hrx-system` `0.3.0+ciru.1` + Stock `ciruai/Qwen4-35B-A3B-Ciru-MASTERCLASS` v6.1 vs This Fork (`DuragonYama/qwen4-ciru-super` + `DuragonYama/hrx-system` `ciru-v61-main`, `incoai` Hybrid Q4_K DFlash2):
 
-| Workload | Stock Loom + Stock Ciru v6.1 | **This Fork (`v10`)** | Speedup / Delta |
+| Workload | Stock Loom + Ciru-MASTERCLASS v6.1 | **This Fork** | Delta |
 |---|---:|---:|---:|
-| **`c=1` short decode** (`256` out) | `139.4 tok/s` (`145.3/l`, `1.84 s`) | **`152.5 tok/s`** (`161.0/l`, `1.68 s`) | **`+9.4%`** (`+10.8%/l`) |
-| **`c=2` short decode** (`256` out) | `198.1 tok/s` (`103.3/l`, `2.58 s`) | **`220.3 tok/s`** (`132.6/l`, `2.32 s`) | **`+11.2%`** (`+28.4%/l`) |
-| **`c=4` short decode** (`256` out) | `253.3 tok/s` (`65.8/l`, `4.04 s`) | **`303.8 tok/s`** (`79.9/l`, `3.37 s`) | **`+19.9%`** (`+21.4%/l`) |
-| **`c=8` short decode** (`256` out) | `286.9 tok/s` (`37.2/l`, `7.14 s`) | **`384.9 tok/s`** (`52.2/l`, `5.32 s`) | **`+34.2%`** (`+40.3%/l`) |
-| **`c=16` short decode** (`256` out) | `473.5 tok/s*` (`32.3/l`, 64K MTP) | **`498.9 tok/s`** (`34.5/l`, **1M DFlash2**) | **`+5.4%`** (`+38%` vs Stock DFlash2) |
-| **`c=24` short decode** (`256` out) | `575.5 tok/s*` (`26.2/l`, 64K MTP) | **`597.3 tok/s`** (`27.6/l`, **1M DFlash2**) | **`+3.8%`** (16× larger ctx) |
-| **`c=32` short decode** (`256` out) | `651.6 tok/s*` (`22.6/l`, 64K MTP) | **`692.5 tok/s`** (`23.7/l`, **1M DFlash2**) | **`+6.3%`** (`11.83 s` wall) |
-| **25K cached `c=1`** (`1M DFlash2`) | `73.6 tok/s` (`80.9 ms` TTFT) | **`110.6 tok/s`** (`44.6 ms` TTFT) | **`+50.3%` (`1.50×`)**, `-45%` TTFT |
-| **25K cached `c=8`** (`1M DFlash2`) | `222.5 tok/s` (`198.3 ms` TTFT) | **`259.7 tok/s`** (`120.7 ms` TTFT) | **`+16.7%`**, `-39%` TTFT |
-| **25K cached `c=16`** (`he-fast-c32`) | `358.2 tok/s` (`403.0 ms` TTFT) | **`443.0 tok/s`** (`174.3 ms` TTFT) | **`+23.7%`**, `2.31×` faster TTFT |
-| **25K cached `c=24`** (`he-fast-c32`) | `418.9 tok/s` (`537.3 ms` TTFT) | **`476.7 tok/s`** (`243.6 ms` TTFT) | **`+13.8%`**, `2.21×` faster TTFT |
-| **25K cached `c=32`** (`he-fast-c32`) | `466.1 tok/s` (`747.9 ms` TTFT) | **`524.8 tok/s`** (`308.6 ms` TTFT) | **`+12.6%`**, `2.42×` faster TTFT |
-| **1080p fresh (`auto`) TTFT** | `610.8 ms` | **`545.1 ms`** | **`-10.8%`** (`-65.7 ms`) |
-| **1080p repeat (LRU) TTFT** | `609.7 ms` | **`314.8 ms`** | **`1.94×` faster** |
-| **1080p `detail: "low"` TTFT** | `611.3 ms` | **`331.0 ms`** (`196.2 ms` on JPEG) | **`1.85×–3.13×` faster** |
-| **16× Cold-Wave Burst (`~18.5K` sys)** | `83.41 s` (`0/16` hits, `0.0%`) | **`5.53 s`** (`15/16` hits, `93.7%`) | **`15.1×` faster** |
-| **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K/12K/32K) | **`+3 tasks`**, 0 drift |
+| **`c=1` short decode** (`1M DFlash2`, 256 out) | `139.4 tok/s` (`145.3/l`) | **`152.5 tok/s`** (`161.0/l`) | **`+9.4%`** |
+| **`c=2` short decode** (`1M DFlash2`, 256 out) | `198.1 tok/s` (`103.3/l`) | **`220.3 tok/s`** (`132.6/l`) | **`+11.2%`** |
+| **`c=4` short decode** (`1M DFlash2`, 256 out) | `253.3 tok/s` (`65.8/l`) | **`303.8 tok/s`** (`79.9/l`) | **`+19.9%`** |
+| **`c=8` short decode** (`1M DFlash2`, 256 out) | `286.9 tok/s` (`37.2/l`) | **`384.9 tok/s`** (`52.2/l`) | **`+34.2%`** |
+| **`c=16*` short decode** (`1M DFlash2`, 256 out) | `316.2 tok/s` (`20.4/l`) | **`406.2 tok/s`** (`26.1/l`) | **`+28.5%`** |
+| **`c=24*` short decode** (`1M DFlash2`, 256 out) | `363.6 tok/s` (`16.0/l`) | **`481.9 tok/s`** (`21.4/l`) | **`+32.5%`** |
+| **`c=32*` short decode** (`1M DFlash2`, 256 out) | `405.6 tok/s` (`13.3/l`) | **`549.4 tok/s`** (`18.2/l`) | **`+35.5%`** |
+| **25K cached `c=1`** (`1M DFlash2`, 128 out) | `73.6 tok/s` (`81 ms` TTFT) | **`110.6 tok/s`** (`45 ms` TTFT) | **`+50.3%` (`1.50×`)** |
+| **25K cached `c=8`** (`1M DFlash2`, 128 out) | `222.5 tok/s` (`198 ms` TTFT) | **`259.7 tok/s`** (`121 ms` TTFT) | **`+16.7%`** |
+| **25K cached `c=16`** (`he-fast-c32`, 128 out) | `358.2 tok/s` (`403 ms` TTFT) | **`443.0 tok/s`** (`174 ms` TTFT) | **`+23.7%`** |
+| **25K cached `c=24`** (`he-fast-c32`, 128 out) | `418.9 tok/s` (`537 ms` TTFT) | **`476.7 tok/s`** (`244 ms` TTFT) | **`+13.8%`** |
+| **25K cached `c=32`** (`he-fast-c32`, 128 out) | `466.1 tok/s` (`748 ms` TTFT) | **`524.8 tok/s`** (`309 ms` TTFT) | **`+12.6%`** |
+| **1080p fresh (`auto`) TTFT** | `610.8 ms` | **`545.1 ms`** | **`-10.8%`** |
+| **1080p repeat (LRU) TTFT** | `609.7 ms` | **`314.8 ms`** | **`1.94×`** |
+| **1080p `detail: "low"` TTFT** | `611.3 ms` | **`331.0 ms`** (`196 ms` on JPEG) | **`1.85×–3.13×`** |
+| **16× Cold-Wave Burst (`~18.5K` prefix)** | `83.41 s` (`0%` cache hit) | **`5.53 s`** (`93.7%` cache hit) | **`15.1×`** |
+| **Quality Gate (38 tasks, `c=1`)** | `35/38 (92.1%)` | **`38/38 (100.0%)`** (`3/3` NIAH 4K–32K) | **`+3`** |
 
-*Stock's default 1M DFlash2 preset caps at 8 rows; for `c=16..32` short decode Stock is given its fastest high-concurrency preset (`he-fast-c32`, 64K MTP), and `25K c=16..32` matches `he-fast-c32` preset-to-preset. On `vision-dflash-1m-c32`, `25K c=32` also reaches `525.4 tok/s` agg (`592.3 tok/s` pure decode). GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
-
-### Real-World Agentic Throughput (100 Unseen Multi-Step + Vision Cases, 120 W)
-
-Paired with [`DuragonYama/hrx-system` (`ciru-v61-main`)](https://github.com/DuragonYama/hrx-system/tree/ciru-v61-main) (in-flight prefix-leader coalescing + `LOOM_SERVE_PREFIX_CACHE_CAPACITY=96`, `--device="amdgpu://?completion_spin_ns=200000"`, alongside a live 26B Gemma-4 polisher on the same GPU):
-
-- **Wall time:** `47m 09s` (`127.3 cases/hr`) on Stock Ciru v6.1 (`c=8`) → **`24m 06s` (`249.0 cases/hr`, `1.96×` faster)** at `c=16` (`95/100`), and **`20m 04s` (`299.0 cases/hr`, `2.35×` faster)** on `v10` at `c=32` (`60/60` Core-60, `93/100` overall, `100/100` hygiene, `95.5%` prompt cache hit, `0` big evictions, zero server errors / zero MES warnings; prior `v9 c=32` hit `20m 20s` / `96/100`).
+*\*1M-context DFlash2 comparison: Stock `vision-dflash-1m-c8` caps at 8 active rows and queues excess requests, while this fork runs 16/32 active rows (`vision-dflash-1m-c16`/`c32`, `w=4` via `verify_m96`/`verify_m128`). On shared-prefix prompts at `c=32`, Fork 1M DFlash2 peaks at `692.5 tok/s` vs Stock 64K MTP (`he-fast-c32`) `651.6 tok/s`. GPU memory footprint after `c=32` under `--pool_backing=elastic --memory_bytes=75161927680` (70 GiB cap): **30.51 GiB GTT + 150.8 MiB VRAM**.*
 
 ## What's Changed
 
@@ -83,18 +77,32 @@ cp ./qwen4-ciru-super/presets/model-c16.json ./ciru-masterclass/model.json
 
 3. Build and install HRX / Loom from [`DuragonYama/hrx-system` (`ciru-v61-main`)](https://github.com/DuragonYama/hrx-system/tree/ciru-v61-main) (or use Stock HRX `0.3.0`).
 
-4. Start `loom-serve`:
+4. Start `loom-serve` (pass a small `serve.json` to override `prefix_cache_capacity` / `session_cache_capacity` without editing `model.json`):
+
+```json
+{
+  "name": "qwen4-ciru",
+  "model": {
+    "path": "./ciru-masterclass/model.json",
+    "preset": "vision-dflash-1m-c16"
+  },
+  "definition": {
+    "kind": "text",
+    "prefix_cache_capacity": 48,
+    "session_cache_capacity": 0
+  }
+}
+```
 
 ```bash
-LOOM_SERVE_PREFIX_CACHE_CAPACITY=48 LOOM_SERVE_PREFIX_COALESCE_MIN=1024 \
-loom-serve --model=./ciru-masterclass/model.json \
-  --preset=vision-dflash-1m-c16 \
-  '--device=amdgpu://?completion_spin_ns=200000' \
+LOOM_SERVE_PREFIX_COALESCE_MIN=1024 \
+loom-serve --model=./serve.json \
+  --device=amdgpu \
   --pool_backing=elastic --memory_bytes=75161927680 \
   --listen=127.0.0.1:8080 --heartbeat_ms=1000
 ```
 
-Use `--preset=vision-dflash-1m-c32` for 32-row serving (`~594 tok/s`), `--preset=vision-dflash-1m-c16-prefill8k` for 8K prefill chunks, or `--device=amdgpu` (default active spin) when `loom-serve` has exclusive GPU use.
+Use `"preset": "vision-dflash-1m-c32"` for 32-row serving (`~549 tok/s` divergent, up to `692.5 tok/s` shared-prefix), `"vision-dflash-1m-c16-prefill8k"` for 8K prefill chunks, or `'--device=amdgpu://?completion_spin_ns=200000'` when sharing the GPU with another process.
 
 Optional quality gate and drafter conversion:
 
