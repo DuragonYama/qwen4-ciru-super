@@ -1067,14 +1067,21 @@ kernel.def target(@dflash_sel_wave32) @dflash_chain_publish(%live_spans: index) 
     //   M=2..4 (verify_le4): +1.63 ms/draft -> [16.83, 18.46, 20.10]
     //   M=5..8 (verify_le8): +1.55 ms/draft (+0.5 ms stage jump at M=5) -> [21.65, 23.00, 24.30, 25.55]
     //   M=9..16 (verify_m16): +1.15 ms/draft -> [26.70 .. 34.75]
-    //   Context QSA penalty: +0.18 ms/1k tokens up to 8k (capped cleanly for sparse QSA).
+    //   Context sparse QSA penalty: +0.16 ms/1K up to 8K (+1.28 ms), then +0.04 ms/1K past 8K
+    //   (fixes unbounded linear +0.16 ms/1K penalty that reached +41.9 ms at 256K).
     %pos_f = scalar.uitofp %start_pos_w : i32 to f32
     %pos_cap = scalar.constant 262144.0 : f32
     %pos_clamped = scalar.minnumf %pos_f, %pos_cap : f32
     %inv1k = scalar.constant 0.0009765625 : f32
     %pos_k = scalar.mulf %pos_clamped, %inv1k : f32
-    %qsa_slope = scalar.constant 0.16 : f32
-    %qsa_ms = scalar.mulf %pos_k, %qsa_slope : f32
+    %qsa_knee = scalar.constant 8.0 : f32
+    %pos_lo = scalar.minnumf %pos_k, %qsa_knee : f32
+    %pos_hi_raw = scalar.subf %pos_k, %qsa_knee : f32
+    %pos_hi = scalar.maxnumf %pos_hi_raw, %zero_f : f32
+    %qsa_slope_lo = scalar.constant 0.16 : f32
+    %qsa_slope_hi = scalar.constant 0.04 : f32
+    %qsa_lo = scalar.mulf %pos_lo, %qsa_slope_lo : f32
+    %qsa_ms = scalar.fmaf %pos_hi, %qsa_slope_hi, %qsa_lo : f32
     %c0_base = scalar.constant 15.4 : f32
     %c0_single = scalar.addf %c0_base, %qsa_ms : f32
     %c_multi_base = scalar.constant 22.0 : f32
