@@ -818,8 +818,8 @@ kernel.def target(@q8_dec_sk8_wave32) @q8_dec_m32_nodup_4w(%active_rows: index, 
   kernel.return
 }
 
-// Zero-duplicate M=33..64 (4x16-row M-tiles reading Q8_0 weights ONCE for all 64 tokens, 0 LDS, 0.000-ULP!)
-func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, %n: index, %end: index, %wcol: index, %lane: index, %input: buffer, %weight: buffer, %output: buffer) {
+// Zero-duplicate M=33..128 (4x16-row M-tiles per 64-row batch reading Q8_0 weights ONCE, 0 LDS, 0.000-ULP!)
+func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, %n: index, %end: index, %m_base: index, %wcol: index, %lane: index, %input: buffer, %weight: buffer, %output: buffer) {
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -857,18 +857,22 @@ func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, 
   %cd_lane_off = index.add %cd_row_off, %cd_half_off : offset
   %code_base = index.add %code_plane, %cd_lane_off : offset
   %last_t = index.sub %end, %c1 : index
-  %tok0_r = index.min %col, %last_t : index
+  %col0 = index.add %m_base, %col : index
+  %tok0_r = index.min %col0, %last_t : index
   %tok0 = index.assume %tok0_r [ge(%tok0_r, 0), lt(%tok0_r, %cap)] : index
-  %has_m1 = index.cmp ugt, %end, %c16 : index
-  %has_m2 = index.cmp ugt, %end, %c32 : index
-  %has_m3 = index.cmp ugt, %end, %c48 : index
-  %col16 = index.add %col, %c16 : index
+  %mb1 = index.add %m_base, %c16 : index
+  %mb2 = index.add %m_base, %c32 : index
+  %mb3 = index.add %m_base, %c48 : index
+  %has_m1 = index.cmp ult, %mb1, %end : index
+  %has_m2 = index.cmp ult, %mb2, %end : index
+  %has_m3 = index.cmp ult, %mb3, %end : index
+  %col16 = index.add %mb1, %col : index
   %tok1_r = index.min %col16, %last_t : index
   %tok1 = index.assume %tok1_r [ge(%tok1_r, 0), lt(%tok1_r, %cap)] : index
-  %col32 = index.add %col, %c32 : index
+  %col32 = index.add %mb2, %col : index
   %tok2_r = index.min %col32, %last_t : index
   %tok2 = index.assume %tok2_r [ge(%tok2_r, 0), lt(%tok2_r, %cap)] : index
-  %col48 = index.add %col, %c48 : index
+  %col48 = index.add %mb3, %col : index
   %tok3_r = index.min %col48, %last_t : index
   %tok3 = index.assume %tok3_r [ge(%tok3_r, 0), lt(%tok3_r, %cap)] : index
   %xv = buffer.view %input[%o0] : buffer -> view<[%cap]x[%k16]x16xbf16>
@@ -940,7 +944,8 @@ func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, 
     scf.yield %nacc0, %nacc1, %nacc2, %nacc3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
   scf.for %ei = [%c0 to %c8 step %c1] unroll {
-    %tok = index.madd %ei, %c2, %hw : index
+    %ltok = index.madd %ei, %c2, %hw : index
+    %tok = index.add %m_base, %ltok : index
     %lv0 = index.cmp ult, %tok, %end : index
     scf.if %lv0 {
       %vf0 = vector.extract %racc0[%ei] : vector<8xf32> -> f32
@@ -948,7 +953,7 @@ func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, 
       %ts0 = index.assume %tok [ge(%tok, 0), lt(%tok, %out_cap)] : index
       view.store %bf0, %ov[%ts0, %col_g] : bf16, view<[%out_cap]x[%n]xbf16>
     }
-    %tok_1 = index.add %tok, %c16 : index
+    %tok_1 = index.add %mb1, %ltok : index
     %lv1 = index.cmp ult, %tok_1, %end : index
     scf.if %lv1 {
       %vf1 = vector.extract %racc1[%ei] : vector<8xf32> -> f32
@@ -956,7 +961,7 @@ func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, 
       %ts1 = index.assume %tok_1 [ge(%tok_1, 0), lt(%tok_1, %out_cap)] : index
       view.store %bf1, %ov[%ts1, %col_g] : bf16, view<[%out_cap]x[%n]xbf16>
     }
-    %tok_2 = index.add %tok, %c32 : index
+    %tok_2 = index.add %mb2, %ltok : index
     %lv2 = index.cmp ult, %tok_2, %end : index
     scf.if %lv2 {
       %vf2 = vector.extract %racc2[%ei] : vector<8xf32> -> f32
@@ -964,7 +969,7 @@ func.def inline @q8_dec_m64_nodup_body(%cap: index, %out_cap: index, %k: index, 
       %ts2 = index.assume %tok_2 [ge(%tok_2, 0), lt(%tok_2, %out_cap)] : index
       view.store %bf2, %ov[%ts2, %col_g] : bf16, view<[%out_cap]x[%n]xbf16>
     }
-    %tok_3 = index.add %tok, %c48 : index
+    %tok_3 = index.add %mb3, %ltok : index
     %lv3 = index.cmp ult, %tok_3, %end : index
     scf.if %lv3 {
       %vf3 = vector.extract %racc3[%ei] : vector<8xf32> -> f32
@@ -980,28 +985,35 @@ kernel.def target(@q8_dec_sk8_wave32) @q8_dec_m64_nodup_1w(%active_rows: index, 
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c16 = index.constant 16 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 16, 1048576), multiple_of(%outputs_arg, 16)] : index
   %active = index.cmp ugt, %active_rows, %c0 : index
   %w_act = index.div %n, %c16 : index
-  %wgs = scf.select %active, %w_act, %c0 : index
+  %rp = index.add %active_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
+  %gx = scf.select %active, %mt, %c0 : index
+  %gy = scf.select %active, %w_act, %c0 : index
   %thr = index.constant 32 : index
-  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%thr, %c1, %c1) : index
 } launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %k = index.assume %inputs_arg [range(%inputs_arg, 512, 32768), multiple_of(%inputs_arg, 64)] : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 16, 1048576), multiple_of(%outputs_arg, 16)] : index
   %o0 = index.constant 0 : offset
-  %c0 = index.constant 0 : index
+  %c64 = index.constant 64 : index
   %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
   %ew = view.load %hv[0] : view<3xi32> -> i32
   %ev = index.cast %ew : i32 to index
   %end = index.assume %ev [range(%ev, 0, %cap)] : index
-  %has_work = index.cmp ugt, %end, %c0 : index
+  %batch = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
+  %m_base = index.mul %batch, %c64 : index
+  %has_work = index.cmp ult, %m_base, %end : index
   scf.if %has_work {
-    %wg = kernel.workgroup.id<x> : index
     %lane = kernel.subgroup.lane.id : index
-    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %wg, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, buffer)
+    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %m_base, %wg, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }
@@ -1010,31 +1022,38 @@ kernel.def target(@q8_dec_sk8_wave32) @q8_dec_m64_nodup_2w(%active_rows: index, 
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 32, 1048576), multiple_of(%outputs_arg, 32)] : index
   %active = index.cmp ugt, %active_rows, %c0 : index
   %w_act = index.div %n, %c32 : index
-  %wgs = scf.select %active, %w_act, %c0 : index
+  %rp = index.add %active_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
+  %gx = scf.select %active, %mt, %c0 : index
+  %gy = scf.select %active, %w_act, %c0 : index
   %thr = index.constant 64 : index
-  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%thr, %c1, %c1) : index
 } launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %k = index.assume %inputs_arg [range(%inputs_arg, 512, 32768), multiple_of(%inputs_arg, 64)] : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 32, 1048576), multiple_of(%outputs_arg, 32)] : index
   %o0 = index.constant 0 : offset
-  %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
+  %c64 = index.constant 64 : index
   %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
   %ew = view.load %hv[0] : view<3xi32> -> i32
   %ev = index.cast %ew : i32 to index
   %end = index.assume %ev [range(%ev, 0, %cap)] : index
-  %has_work = index.cmp ugt, %end, %c0 : index
+  %batch = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
+  %m_base = index.mul %batch, %c64 : index
+  %has_work = index.cmp ult, %m_base, %end : index
   scf.if %has_work {
-    %wg = kernel.workgroup.id<x> : index
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
     %wcol = index.madd %wg, %c2, %wave : index
-    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %wcol, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, buffer)
+    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %m_base, %wcol, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }
@@ -1042,32 +1061,38 @@ kernel.def target(@q8_dec_sk8_wave32) @q8_dec_m64_nodup_2w(%active_rows: index, 
 kernel.def target(@q8_dec_sk8_wave32) @q8_dec_m64_nodup_4w(%active_rows: index, %outputs_arg: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 64, 1048576), multiple_of(%outputs_arg, 64)] : index
   %active = index.cmp ugt, %active_rows, %c0 : index
   %w_act = index.div %n, %c64 : index
-  %wgs = scf.select %active, %w_act, %c0 : index
+  %rp = index.add %active_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
+  %gx = scf.select %active, %mt, %c0 : index
+  %gy = scf.select %active, %w_act, %c0 : index
   %thr = index.constant 128 : index
-  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%thr, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%thr, %c1, %c1) : index
 } launch(%inputs_arg: index, %outputs_arg: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %k = index.assume %inputs_arg [range(%inputs_arg, 512, 32768), multiple_of(%inputs_arg, 64)] : index
   %n = index.assume %outputs_arg [range(%outputs_arg, 64, 1048576), multiple_of(%outputs_arg, 64)] : index
   %o0 = index.constant 0 : offset
-  %c0 = index.constant 0 : index
   %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
   %hv = buffer.view %span[%o0] : buffer -> view<3xi32>
   %ew = view.load %hv[0] : view<3xi32> -> i32
   %ev = index.cast %ew : i32 to index
   %end = index.assume %ev [range(%ev, 0, %cap)] : index
-  %has_work = index.cmp ugt, %end, %c0 : index
+  %batch = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
+  %m_base = index.mul %batch, %c64 : index
+  %has_work = index.cmp ult, %m_base, %end : index
   scf.if %has_work {
-    %wg = kernel.workgroup.id<x> : index
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
     %wcol = index.madd %wg, %c4, %wave : index
-    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %wcol, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, buffer, buffer, buffer)
+    func.call @q8_dec_m64_nodup_body(%cap, %cap, %k, %n, %end, %m_base, %wcol, %lane, %input, %weight, %output) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }

@@ -17,7 +17,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -117,9 +117,9 @@ command.def @flash_next_hc_q8_small_from_normalized(%eff_rows: index, %down_inje
       %c6_hc = index.constant 6 : index
       %c7_hc = index.constant 7 : index
       %is_m32_stage = index.cmp eq, %dot_mode, %c6_hc : index
-      %is_m64_stage = index.cmp eq, %dot_mode, %c7_hc : index
+      %is_m64_stage = index.cmp uge, %dot_mode, %c7_hc : index
       scf.if %is_m64_stage {
-        // dot_packet == 7 (verify_m64, M=33..64): 1-pass HC Down+Inject + 1-pass HC Up+Mix (0 dead launches, 0.000-ULP + TSAN-clean!)
+        // dot_packet == 7|8|9 (verify_m64/m96/m128, M=33..128): 1-pass/2-batch HC Down+Inject + HC Up+Mix (0 dead launches, 0.000-ULP + TSAN-clean!)
         kernel.launch @hc_down_ss_m64_g4_8w[%eff_rows](%span, %normalized, %down_inject, %lowrank, %injection) : [index](buffer, buffer, view<2263040xi8>, buffer, buffer)
         kernel.launch @hc_up_s4_64f[%eff_rows](%span, %normalized, %lowrank, %up_weight, %mixed) : [index](buffer, buffer, buffer, view<2228224xi8>, buffer)
       } else {

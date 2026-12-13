@@ -729,16 +729,21 @@ func.def inline @dflash_warm_fc_reduce_phase(
   func.return
 }
 
-// Fused dflash_warm_gather + fc.weight (10240->2048) 1-pass M<=64 BF16-WMMA projection:
+// Fused dflash_warm_gather + fc.weight (10240->2048) 1-pass/2-tile L2-coherent M<=128 BF16-WMMA projection:
 // reads tapped features directly from %target_residual[%features_origin] via %tail_info[row,0]
-// and reads 22.3 MB fc.weight ONCE across up to 4x16 M-tiles (4 KiB LDS, 0-readback warm at c=8..32!).
+// and reads 22.3 MB fc.weight across 4x16 M-tiles per 64-row batch (4 KiB LDS, 0-readback warm at c=8..32!).
 kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m64(%live_rows: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
   %c128 = index.constant 128 : index
+  %rp = index.add %live_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c128, %c0 : index
-  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+  %gx = scf.select %nz, %mt, %c0 : index
+  %gy = scf.select %nz, %c128, %c0 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%capacity_arg: index, %tail_epoch_arg: buffer, %tail_info_arg: buffer, %residual_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %tail_epoch, %tail_info, %residual, %weight, %output = buffer.assume.noalias %tail_epoch_arg, %tail_info_arg, %residual_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
   %cap = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
@@ -752,6 +757,7 @@ kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m64(%live_rows: index) {
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
   %c80 = index.constant 80 : index
   %c320 = index.constant 320 : index
   %c640 = index.constant 640 : index
@@ -763,9 +769,11 @@ kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m64(%live_rows: index) {
   %o4096 = index.constant 4096 : offset
   %lds_b = buffer.alloca<workgroup> align(16) %o4096 : buffer
   %lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x16xf32>
-  %nz = index.cmp ugt, %end, %c0 : index
+  %batch = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
+  %m_base = index.mul %batch, %c64 : index
+  %nz = index.cmp ult, %m_base, %end : index
   scf.if %nz {
-    %wg = kernel.workgroup.id<x> : index
     %wave_r = kernel.subgroup.id : index
     %wave = index.assume %wave_r [range(%wave_r, 0, 3)] : index
     %lane_r = kernel.subgroup.lane.id : index
@@ -781,27 +789,31 @@ kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m64(%live_rows: index) {
     %row_org = index.scale %col_g, %row_bytes : index, offset -> offset
     %last_t = index.sub %end, %c1 : index
     %info = buffer.view %tail_info[%o0] : buffer -> view<[%cap]x4xi32>
-    %has1 = index.cmp ult, %c16, %end : index
-    %has2 = index.cmp ult, %c32, %end : index
-    %has3 = index.cmp ult, %c48, %end : index
-    %t0_r = index.min %col, %last_t : index
+    %mb1 = index.add %m_base, %c16 : index
+    %mb2 = index.add %m_base, %c32 : index
+    %mb3 = index.add %m_base, %c48 : index
+    %has1 = index.cmp ult, %mb1, %end : index
+    %has2 = index.cmp ult, %mb2, %end : index
+    %has3 = index.cmp ult, %mb3, %end : index
+    %c0_col = index.add %m_base, %col : index
+    %t0_r = index.min %c0_col, %last_t : index
     %t0 = index.assume %t0_r [ge(%t0_r, 0), lt(%t0_r, %cap)] : index
     %sw0 = view.load %info[%t0, 0] : view<[%cap]x4xi32> -> i32
     %sv0 = index.cast %sw0 : i32 to index
     %src0 = index.assume %sv0 [range(%sv0, 0, 32767), lt(%sv0, %cap)] : index
-    %c16_col = index.add %c16, %col : index
+    %c16_col = index.add %mb1, %col : index
     %t1_r = index.min %c16_col, %last_t : index
     %t1 = index.assume %t1_r [ge(%t1_r, 0), lt(%t1_r, %cap)] : index
     %sw1 = view.load %info[%t1, 0] : view<[%cap]x4xi32> -> i32
     %sv1 = index.cast %sw1 : i32 to index
     %src1 = index.assume %sv1 [range(%sv1, 0, 32767), lt(%sv1, %cap)] : index
-    %c32_col = index.add %c32, %col : index
+    %c32_col = index.add %mb2, %col : index
     %t2_r = index.min %c32_col, %last_t : index
     %t2 = index.assume %t2_r [ge(%t2_r, 0), lt(%t2_r, %cap)] : index
     %sw2 = view.load %info[%t2, 0] : view<[%cap]x4xi32> -> i32
     %sv2 = index.cast %sw2 : i32 to index
     %src2 = index.assume %sv2 [range(%sv2, 0, 32767), lt(%sv2, %cap)] : index
-    %c48_col = index.add %c48, %col : index
+    %c48_col = index.add %mb3, %col : index
     %t3_r = index.min %c48_col, %last_t : index
     %t3 = index.assume %t3_r [ge(%t3_r, 0), lt(%t3_r, %cap)] : index
     %sw3 = view.load %info[%t3, 0] : view<[%cap]x4xi32> -> i32
@@ -876,18 +888,18 @@ kernel.def target(@dflash_wave32) @dflash_warm_fc_wmma_m64(%live_rows: index) {
       } else { scf.yield %a3 : vector<8xf32> }
       scf.yield %na0, %na1, %na2, %na3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
-    func.call @dflash_warm_fc_reduce_phase(%cap, %end, %c0, %wave, %hw, %col, %col_g, %acc0, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
+    func.call @dflash_warm_fc_reduce_phase(%cap, %end, %m_base, %wave, %hw, %col, %col_g, %acc0, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
     scf.if %has1 {
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %c16, %wave, %hw, %col, %col_g, %acc1, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
+      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %mb1, %wave, %hw, %col, %col_g, %acc1, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
     }
     scf.if %has2 {
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %c32, %wave, %hw, %col, %col_g, %acc2, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
+      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %mb2, %wave, %hw, %col, %col_g, %acc2, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
     }
     scf.if %has3 {
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %c48, %wave, %hw, %col, %col_g, %acc3, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
+      func.call @dflash_warm_fc_reduce_phase(%cap, %end, %mb3, %wave, %hw, %col, %col_g, %acc3, %lds, %ov) : (index, index, index, index, index, index, index, vector<8xf32>, view<4x16x16xf32>, view<[%cap]x2048xbf16>)
     }
   }
   kernel.return

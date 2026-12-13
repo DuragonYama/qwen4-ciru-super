@@ -13,7 +13,7 @@ kernel.decl @qsa_wmma_packed_prefill(%query_count: index) launch(%key_origin: of
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
@@ -45,7 +45,13 @@ command.def public @qsa_index_projection(%count: index, %width: index) launch(%s
   } else {
     %is_dot_stage = index.cmp ne, %dot_packet, %c0 : index
     scf.if %is_dot_stage {
-      kernel.launch @qsa_index_dot_coal_dyn[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      %c8_ip = index.constant 8 : index
+      %dp_ge8_ip = index.cmp uge, %dot_packet, %c8_ip : index
+      scf.if %dp_ge8_ip {
+        kernel.launch @qsa_index_matrix[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @qsa_index_dot_coal_dyn[%count, %width](%width, %span, %input, %weight, %output) : [index, index](index, buffer, buffer, buffer, buffer)
+      }
     } else {
       %dots, %matrix = func.call pure @qsa_index_projection_rows(%count) : (index) -> (index, index)
       %c16 = index.constant 16 : index
@@ -102,6 +108,7 @@ kernel.decl @g4_dense_dec(%active_rows: index, %outputs: index) launch(%out_cap:
 kernel.decl @g4_dense_m16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m32(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_m64(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
+kernel.decl @g4_dense_prefill_wmma(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 kernel.decl @g4_dense_prefill_f16(%active_rows: index, %outputs: index) launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xf_arg: buffer, %w_arg: buffer, %out_arg: buffer)
 
 kernel.decl @qsa_fused_attn_k_append(%workload_count: index) launch(%key_origin: offset, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %k_weight: buffer, %k_norm: buffer, %arena: buffer)
@@ -332,12 +339,15 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
   %sink = buffer.alloca<global> align(16) %sink_bytes : buffer
   %dot_packet = config.get @flash_next.dot_packet : index
   %is_dot_stage = index.cmp ne, %dot_packet, %empty_count : index
-  %narrow_score_limit = index.constant 64 : index
+  %c8_dp_q = index.constant 8 : index
+  %dp_ge8_q = index.cmp uge, %dot_packet, %c8_dp_q : index
+  %narrow_score_limit = index.constant 128 : index
   %small_cap = index.cmp ule, %tokens, %narrow_score_limit : index
   %stage_is_narrow = scalar.ori %is_dot_stage, %small_cap : i1
-  // 8-block group-max scratch for narrow decode/verify (<=64 rows):
-  // 64 rows * (context_capacity / 32) * 4 B = 8 * context_capacity B (2 MiB @ 256k).
-  %gmax_row_bytes = index.constant 8 : offset
+  // 8-block group-max scratch for narrow decode/verify (<=64 rows: 8*ctx; M=65..128: 16*ctx):
+  %gmax_rb8 = index.constant 8 : offset
+  %gmax_rb16 = index.constant 16 : offset
+  %gmax_row_bytes = scf.select %dp_ge8_q, %gmax_rb16, %gmax_rb8 : offset
   %gmax_bytes = index.scale %capacity, %gmax_row_bytes : index, offset -> offset
   %gmax_buf = buffer.alloca<global> align(256) %gmax_bytes : buffer
   %query_zero = index.constant 0 : index
@@ -390,29 +400,34 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
           %xq_rb_n = index.constant 2048 : offset %xsc_rb_n = index.constant 32 : offset %xf_rb_n = index.constant 4096 : offset
           %xq_b_n = index.scale %tokens, %xq_rb_n : index, offset -> offset
           %xsc_b_n = index.scale %tokens, %xsc_rb_n : index, offset -> offset
-          %xf_b_n = index.scale %tokens, %xf_rb_n : index, offset -> offset
           %xq_n = buffer.alloca<global> align(256) %xq_b_n : buffer
           %xsc_n = buffer.alloca<global> align(256) %xsc_b_n : buffer
-          %xf_n = buffer.alloca<global> align(256) %xf_b_n : buffer
           %query_weight = command.parameter %parameters, "blk.{}.attn_q.weight"[%layer] : view<8683520xi8>
-          %q_q8_n = scf.select %q_le64, %workload_count, %plain : index
-          command.concurrent {
-            kernel.launch @g4_h256_q8_pack[%q_q8_n, %hidden_width](%hidden_width, %span, %input, %xq_n, %xsc_n) : [index, index](index, buffer, buffer, buffer, buffer)
-            scf.if %q_tok_gt64 {
-              kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_n) : [index, index](index, buffer, buffer, buffer)
+          scf.if %dp_ge8_q {
+            kernel.launch @g4_h256_q8_pack[%workload_count, %hidden_width](%hidden_width, %span, %input, %xq_n, %xsc_n) : [index, index](index, buffer, buffer, buffer, buffer)
+            kernel.launch @g4_dense_prefill_wmma[%workload_count, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+          } else {
+            %xf_b_n = index.scale %tokens, %xf_rb_n : index, offset -> offset
+            %xf_n = buffer.alloca<global> align(256) %xf_b_n : buffer
+            %q_q8_n = scf.select %q_le64, %workload_count, %plain : index
+            command.concurrent {
+              kernel.launch @g4_h256_q8_pack[%q_q8_n, %hidden_width](%hidden_width, %span, %input, %xq_n, %xsc_n) : [index, index](index, buffer, buffer, buffer, buffer)
+              scf.if %q_tok_gt64 {
+                kernel.launch @g4_h256_f16_pack[%q_rm, %hidden_width](%hidden_width, %span, %input, %xf_n) : [index, index](index, buffer, buffer, buffer)
+              }
             }
-          }
-          command.concurrent {
-            kernel.launch @g4_dense_dec[%q_r4, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            kernel.launch @g4_dense_m16[%q_r16, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            scf.if %q_tok_gt16 {
-              kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            }
-            scf.if %q_tok_gt32 {
-              kernel.launch @g4_dense_m64[%q_r64, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
-            }
-            scf.if %q_tok_gt64 {
-              kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+            command.concurrent {
+              kernel.launch @g4_dense_dec[%q_r4, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+              kernel.launch @g4_dense_m16[%q_r16, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+              scf.if %q_tok_gt16 {
+                kernel.launch @g4_dense_m32[%q_r32, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+              }
+              scf.if %q_tok_gt32 {
+                kernel.launch @g4_dense_m64[%q_r64, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xq_n, %xsc_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, buffer, view<8683520xi8>, buffer)
+              }
+              scf.if %q_tok_gt64 {
+                kernel.launch @g4_dense_prefill_f16[%q_rm, %query_gate_width](%tokens, %query_gate_width, %hidden_width, %span, %xf_n, %query_weight, %query_gate) : [index, index](index, index, index, buffer, buffer, view<8683520xi8>, buffer)
+              }
             }
           }
         scf.if %mixed {
@@ -543,41 +558,55 @@ command.def public @flash_next_qsa_queries(%workload_count: index, %layer: index
   scf.if %is_wide_a {
     kernel.launch @qsa_wmma_packed_prefill[%workload_count](%key_origin, %value_origin, %span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
-    command.concurrent {
-      command.serial {
-        scf.if %can_prefill {
-          kernel.launch @qsa_wmma_packed_prefill[%prefill_tokens](%key_origin, %value_origin, %span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.if %dp_ge8_q {
+      %c96_sp = index.constant 96 : index
+      %c128_sp = index.constant 128 : index
+      %is_dp8_sp = index.cmp eq, %dot_packet, %c8_dp_q : index
+      %sp_lim_hi = scf.select %is_dp8_sp, %c96_sp, %c128_sp : index
+      %max_sp_hi = index.min %tokens, %sp_lim_hi : index
+      command.launch @qsa_split_attention[%workload_count, %max_sp_hi, %key_origin, %value_origin](%span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      command.concurrent {
+        command.serial {
+          scf.if %can_prefill {
+            kernel.launch @qsa_wmma_packed_prefill[%prefill_tokens](%key_origin, %value_origin, %span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index](offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+          }
         }
+        command.launch @qsa_split_attention[%split_tokens, %maximum_split, %key_origin, %value_origin](%span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
       }
-      command.launch @qsa_split_attention[%split_tokens, %maximum_split, %key_origin, %value_origin](%span, %mapping, %rows, %query, %query_gate, %arena, %selected, %workspace) : [index, index, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     }
   }
     %ao_q_rb = index.constant 4096 : offset %ao_sc_rb = index.constant 64 : offset %ao_f_rb = index.constant 8192 : offset
     %ao_q_b = index.scale %tokens, %ao_q_rb : index, offset -> offset
     %ao_sc_b = index.scale %tokens, %ao_sc_rb : index, offset -> offset
-    %ao_f_b = index.scale %tokens, %ao_f_rb : index, offset -> offset
     %ao_q = buffer.alloca<global> align(256) %ao_q_b : buffer
     %ao_sc = buffer.alloca<global> align(256) %ao_sc_b : buffer
-    %ao_f = buffer.alloca<global> align(256) %ao_f_b : buffer
     %ow_g4 = command.parameter %parameters, "blk.{}.attn_output.weight"[%layer] : view<4333568xi8>
-    %ao_q8 = scf.select %q_le64, %workload_count, %plain : index
-    command.concurrent {
-      kernel.launch @g4_h256_q8_pack[%ao_q8, %output_width](%output_width, %span, %workspace, %ao_q, %ao_sc) : [index, index](index, buffer, buffer, buffer, buffer)
-      scf.if %q_tok_gt64 {
-        kernel.launch @g4_h256_f16_pack[%q_rm, %output_width](%output_width, %span, %workspace, %ao_f) : [index, index](index, buffer, buffer, buffer)
+    scf.if %dp_ge8_q {
+      kernel.launch @g4_h256_q8_pack[%workload_count, %output_width](%output_width, %span, %workspace, %ao_q, %ao_sc) : [index, index](index, buffer, buffer, buffer, buffer)
+      kernel.launch @g4_dense_prefill_wmma[%workload_count, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+    } else {
+      %ao_f_b = index.scale %tokens, %ao_f_rb : index, offset -> offset
+      %ao_f = buffer.alloca<global> align(256) %ao_f_b : buffer
+      %ao_q8 = scf.select %q_le64, %workload_count, %plain : index
+      command.concurrent {
+        kernel.launch @g4_h256_q8_pack[%ao_q8, %output_width](%output_width, %span, %workspace, %ao_q, %ao_sc) : [index, index](index, buffer, buffer, buffer, buffer)
+        scf.if %q_tok_gt64 {
+          kernel.launch @g4_h256_f16_pack[%q_rm, %output_width](%output_width, %span, %workspace, %ao_f) : [index, index](index, buffer, buffer, buffer)
+        }
       }
-    }
-    command.concurrent {
-      kernel.launch @g4_dense_dec[%q_r4, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      kernel.launch @g4_dense_m16[%q_r16, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      scf.if %q_tok_gt16 {
-        kernel.launch @g4_dense_m32[%q_r32, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      }
-      scf.if %q_tok_gt32 {
-        kernel.launch @g4_dense_m64[%q_r64, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
-      }
-      scf.if %q_tok_gt64 {
-        kernel.launch @g4_dense_prefill_f16[%q_rm, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_f, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
+      command.concurrent {
+        kernel.launch @g4_dense_dec[%q_r4, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+        kernel.launch @g4_dense_m16[%q_r16, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+        scf.if %q_tok_gt16 {
+          kernel.launch @g4_dense_m32[%q_r32, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+        }
+        scf.if %q_tok_gt32 {
+          kernel.launch @g4_dense_m64[%q_r64, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_q, %ao_sc, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, buffer, view<4333568xi8>, buffer)
+        }
+        scf.if %q_tok_gt64 {
+          kernel.launch @g4_dense_prefill_f16[%q_rm, %hidden_width](%tokens, %hidden_width, %output_width, %span, %ao_f, %ow_g4, %output) : [index, index](index, index, index, buffer, buffer, view<4333568xi8>, buffer)
+        }
       }
     }
   command.return

@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
 

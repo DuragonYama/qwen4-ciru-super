@@ -920,7 +920,7 @@ kernel.def target(@g4g3_w32) @g4_dec_qkvz_m32(%active_rows: index, %qkv_width: i
 
 // 1-Pass 4-Wave Split-K Transposed i8-WMMA Dense Decode helper for M=33..64 (c=16 w=4!).
 // Uses L1D-resident (4.1 KiB/wave) 2-pair M-loop per 256-K-tile (<=112 VGPRs, 0 spills) + 8 KiB 4-phase LDS epilogue (0.000-ULP!).
-func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %end: index, %grp: index, %wave: index, %lane: index, %wmma_lds: view<4x16x32xf32>, %xq: buffer, %xsc: buffer, %w: buffer, %out: buffer) {
+func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %end: index, %m_base: index, %grp: index, %wave: index, %lane: index, %wmma_lds: view<4x16x32xf32>, %xq: buffer, %xsc: buffer, %w: buffer, %out: buffer) {
   %cap = config.get @flash_next.token_count : index
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index %c8 = index.constant 8 : index %c16 = index.constant 16 : index %c32 = index.constant 32 : index
@@ -949,21 +949,25 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
   %lane16 = index.rem %lane, %c16 : index %half = index.div %lane, %c16 : index
   %is_h0 = index.cmp eq, %half, %c0 : index %sel_h0 = vector.splat %is_h0 : vector<4xi1>
   %end_o = index.min %end, %oc_b : index
-  %m0_ok = index.cmp ult, %lane16, %end_o : index
-  %m0_s = scf.select %m0_ok, %lane16, %c0 : index
+  %m0_idx = index.add %m_base, %lane16 : index
+  %m0_ok = index.cmp ult, %m0_idx, %end_o : index
+  %m0_s = scf.select %m0_ok, %m0_idx, %c0 : index
   %m0_tok = index.assume %m0_s [ge(%m0_s, 0), lt(%m0_s, %cap)] : index
-  %has_m1 = index.cmp ugt, %end_o, %c16 : index
-  %lane16_1 = index.add %lane16, %c16 : index
+  %mb1 = index.add %m_base, %c16 : index
+  %has_m1 = index.cmp ult, %mb1, %end_o : index
+  %lane16_1 = index.add %mb1, %lane16 : index
   %m1_ok = index.cmp ult, %lane16_1, %end_o : index
   %m1_s = scf.select %m1_ok, %lane16_1, %c0 : index
   %m1_tok = index.assume %m1_s [ge(%m1_s, 0), lt(%m1_s, %cap)] : index
-  %has_m2 = index.cmp ugt, %end_o, %c32 : index
-  %lane16_2 = index.add %lane16, %c32 : index
+  %mb2 = index.add %m_base, %c32 : index
+  %has_m2 = index.cmp ult, %mb2, %end_o : index
+  %lane16_2 = index.add %mb2, %lane16 : index
   %m2_ok = index.cmp ult, %lane16_2, %end_o : index
   %m2_s = scf.select %m2_ok, %lane16_2, %c0 : index
   %m2_tok = index.assume %m2_s [ge(%m2_s, 0), lt(%m2_s, %cap)] : index
-  %has_m3 = index.cmp ugt, %end_o, %c48 : index
-  %lane16_3 = index.add %lane16, %c48 : index
+  %mb3 = index.add %m_base, %c48 : index
+  %has_m3 = index.cmp ult, %mb3, %end_o : index
+  %lane16_3 = index.add %mb3, %lane16 : index
   %m3_ok = index.cmp ult, %lane16_3, %end_o : index
   %m3_s = scf.select %m3_ok, %lane16_3, %c0 : index
   %m3_tok = index.assume %m3_s [ge(%m3_s, 0), lt(%m3_s, %cap)] : index
@@ -1039,7 +1043,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
       scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
     %xsv_m0 = scf.for %ri = [%c0 to %c8 step %c1](%acc = %zf32_8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
-      %ri2 = index.mul %ri, %c2 : index %rr = index.add %ri2, %half : index
+      %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr = index.add %m_base, %rr0 : index
       %rok = index.cmp ult, %rr, %end_o : index %rr_s = scf.select %rok, %rr, %c0 : index
       %rr_b = index.assume %rr_s [ge(%rr_s, 0), lt(%rr_s, %cap)] : index
       %e = view.load %xsv[%rr_b, %tile] : view<[%cap]x[%tiles]xf32> -> f32
@@ -1050,7 +1054,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
     %nd01 = vector.fmaf %ts01, %xsv_m0, %ta01 : vector<8xf32>
     %nd10, %nd11 = scf.if %has_m1 -> (vector<8xf32>, vector<8xf32>) {
       %xsv_m1 = scf.for %ri = [%c0 to %c8 step %c1](%acc = %zf32_8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
-        %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr1 = index.add %rr0, %c16 : index
+        %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr1 = index.add %mb1, %rr0 : index
         %rok = index.cmp ult, %rr1, %end_o : index %rr_s = scf.select %rok, %rr1, %c0 : index
         %rr_b = index.assume %rr_s [ge(%rr_s, 0), lt(%rr_s, %cap)] : index
         %e = view.load %xsv[%rr_b, %tile] : view<[%cap]x[%tiles]xf32> -> f32
@@ -1122,7 +1126,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
         scf.yield %n20, %n21, %n30, %n31 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
       }
       %xsv_m2 = scf.for %ri = [%c0 to %c8 step %c1](%acc = %zf32_8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
-        %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr2 = index.add %rr0, %c32 : index
+        %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr2 = index.add %mb2, %rr0 : index
         %rok = index.cmp ult, %rr2, %end_o : index %rr_s = scf.select %rok, %rr2, %c0 : index
         %rr_b = index.assume %rr_s [ge(%rr_s, 0), lt(%rr_s, %cap)] : index
         %e = view.load %xsv[%rr_b, %tile] : view<[%cap]x[%tiles]xf32> -> f32
@@ -1133,7 +1137,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
       %r21 = vector.fmaf %ts21, %xsv_m2, %ta21 : vector<8xf32>
       %r30, %r31 = scf.if %has_m3 -> (vector<8xf32>, vector<8xf32>) {
         %xsv_m3 = scf.for %ri = [%c0 to %c8 step %c1](%acc = %zf32_8 : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
-          %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr3 = index.add %rr0, %c48 : index
+          %ri2 = index.mul %ri, %c2 : index %rr0 = index.add %ri2, %half : index %rr3 = index.add %mb3, %rr0 : index
           %rok = index.cmp ult, %rr3, %end_o : index %rr_s = scf.select %rok, %rr3, %c0 : index
           %rr_b = index.assume %rr_s [ge(%rr_s, 0), lt(%rr_s, %cap)] : index
           %e = view.load %xsv[%rr_b, %tile] : view<[%cap]x[%tiles]xf32> -> f32
@@ -1151,7 +1155,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
   // 4-phase 8 KiB LDS epilogue (16 rows per phase -> 8 WGs/WGP occupancy, 0.000-ULP!)
   %col1 = index.add %lane16, %c16 : index
   %w_tok0 = index.mul %wave, %c4 : index
-  // Phase 0: rows 0..15
+  // Phase 0: rows m_base + 0..15
   scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
     %ri2 = index.mul %ri, %c2 : index %rr = index.add %ri2, %half : index
     %v0 = vector.extract %d00[%ri] : vector<8xf32> -> f32 view.store %v0, %wmma_lds[%wave, %rr, %lane16] : f32, view<4x16x32xf32>
@@ -1160,9 +1164,10 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
     %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
-    %tok_ok = index.cmp ult, %lr, %end_o : index
+    %tok = index.add %m_base, %lr : index
+    %tok_ok = index.cmp ult, %tok, %end_o : index
     scf.if %tok_ok {
-      %tok_s = index.assume %lr [ge(%lr, 0), lt(%lr, %oc_b)] : index
+      %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
       %p0 = view.load %wmma_lds[%c0, %lr, %lane] : view<4x16x32xf32> -> f32
       %p1 = view.load %wmma_lds[%c1, %lr, %lane] : view<4x16x32xf32> -> f32
       %p2 = view.load %wmma_lds[%c2, %lr, %lane] : view<4x16x32xf32> -> f32
@@ -1172,7 +1177,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
       view.store %bf, %ov[%tok_s, %row] : bf16, view<[%oc_b]x[%n_b]xbf16>
     }
   }
-  // Phase 1: rows 16..31 (workgroup-uniform has_m1)
+  // Phase 1: rows m_base + 16..31 (workgroup-uniform has_m1)
   scf.if %has_m1 {
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
@@ -1183,7 +1188,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
       %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
-      %tok = index.add %lr, %c16 : index
+      %tok = index.add %mb1, %lr : index
       %tok_ok = index.cmp ult, %tok, %end_o : index
       scf.if %tok_ok {
         %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
@@ -1197,7 +1202,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
       }
     }
   }
-  // Phase 2: rows 32..47 (workgroup-uniform has_m2)
+  // Phase 2: rows m_base + 32..47 (workgroup-uniform has_m2)
   scf.if %has_m2 {
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
@@ -1208,7 +1213,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
       %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
-      %tok = index.add %lr, %c32 : index
+      %tok = index.add %mb2, %lr : index
       %tok_ok = index.cmp ult, %tok, %end_o : index
       scf.if %tok_ok {
         %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
@@ -1222,7 +1227,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
       }
     }
   }
-  // Phase 3: rows 48..63 (workgroup-uniform has_m3)
+  // Phase 3: rows m_base + 48..63 (workgroup-uniform has_m3)
   scf.if %has_m3 {
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ri = [%c0 to %c8 step %c1] unroll schedule(linear) {
@@ -1233,7 +1238,7 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.for %ti = [%c0 to %c4 step %c1] unroll schedule(linear) {
       %lr_r = index.add %w_tok0, %ti : index %lr = index.assume %lr_r [range(%lr_r, 0, 15)] : index
-      %tok = index.add %lr, %c48 : index
+      %tok = index.add %mb3, %lr : index
       %tok_ok = index.cmp ult, %tok, %end_o : index
       scf.if %tok_ok {
         %tok_s = index.assume %tok [ge(%tok, 0), lt(%tok, %oc_b)] : index
@@ -1250,67 +1255,81 @@ func.def inline @g4_dense_dec_grp_m64(%out_cap: index, %n: index, %k: index, %en
   func.return
 }
 
-// M=33..64 1-Pass i8-WMMA Dense Decode (reads weights ONCE across 4x16 M-tiles, 8 KiB LDS, 0-ULP!)
+// M=33..128 1-Pass/2-Tile L2-Coherent i8-WMMA Dense Decode (reads weights across 4x16 M-tiles, 8 KiB LDS, 0-ULP!)
 kernel.def target(@g4g3_w32) @g4_dense_m64(%active_rows: index, %outputs: index) {
-  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index %c128 = index.constant 128 : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index %c64 = index.constant 64 : index %c128 = index.constant 128 : index
   %grps = index.div %outputs, %c32 : index
+  %rp = index.add %active_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %active_rows, %c0 : index
-  %gx = scf.select %nz, %grps, %c0 : index
-  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+  %gx = scf.select %nz, %mt, %c0 : index
+  %gy = scf.select %nz, %grps, %c0 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%out_cap: index, %n: index, %k: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer) {
   %span, %xq, %xsc, %w, %out = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg : buffer, buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %cap) : (buffer, index) -> (index)
-  %c0 = index.constant 0 : index %o0 = index.constant 0 : offset %o8192 = index.constant 8192 : offset
+  %c0 = index.constant 0 : index %c64 = index.constant 64 : index %o0 = index.constant 0 : offset %o8192 = index.constant 8192 : offset
   %lds_b = buffer.alloca<workgroup> align(16) %o8192 : buffer
   %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x32xf32>
-  %nz = index.cmp ugt, %end, %c0 : index
+  %batch = kernel.workgroup.id<x> : index
+  %grp = kernel.workgroup.id<y> : index
+  %m_base = index.mul %batch, %c64 : index
+  %nz = index.cmp ult, %m_base, %end : index
   scf.if %nz {
-    %grp = kernel.workgroup.id<x> : index
     %wave_raw = kernel.subgroup.id : index %wave = index.assume %wave_raw [range(%wave_raw, 0, 3)] : index
     %lane_raw = kernel.subgroup.lane.id : index %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
-    func.call @g4_dense_dec_grp_m64(%out_cap, %n, %k, %end, %grp, %wave, %lane, %wmma_lds, %xq, %xsc, %w, %out) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
+    func.call @g4_dense_dec_grp_m64(%out_cap, %n, %k, %end, %m_base, %grp, %wave, %lane, %wmma_lds, %xq, %xsc, %w, %out) : (index, index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
   }
   kernel.return
 }
 
-// M=33..64 1-Pass i8-WMMA Fused QKV+Z Decode (reads weights ONCE across 4x16 M-tiles, 8 KiB LDS, 0-ULP!)
+// M=33..128 1-Pass/2-Tile L2-Coherent i8-WMMA Fused QKV+Z Decode (reads weights across 4x16 M-tiles, 8 KiB LDS, 0-ULP!)
 kernel.def target(@g4g3_w32) @g4_dec_qkvz_m64(%active_rows: index, %qkv_width: index, %z_width: index) {
-  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index %c128 = index.constant 128 : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index
+  %c63 = index.constant 63 : index %c64 = index.constant 64 : index %c128 = index.constant 128 : index
   %tot_n = index.add %qkv_width, %z_width : index
   %grps = index.div %tot_n, %c32 : index
+  %rp = index.add %active_rows, %c63 : index
+  %mt = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %active_rows, %c0 : index
-  %gx = scf.select %nz, %grps, %c0 : index
-  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+  %gx = scf.select %nz, %mt, %c0 : index
+  %gy = scf.select %nz, %grps, %c0 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%qkv_cap: index, %qw: index, %zw: index, %counter_words: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %qw_buf: buffer, %zw_buf: buffer, %qkv_arg: buffer, %z_arg: buffer, %cnt_arg: buffer) {
   %span, %xq, %xsc, %qwb, %zwb, %qkv, %zb, %cnt = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %qw_buf, %zw_buf, %qkv_arg, %z_arg, %cnt_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %cap = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %cap) : (buffer, index) -> (index)
-  %c0 = index.constant 0 : index %c32 = index.constant 32 : index %c128 = index.constant 128 : index %c2048 = index.constant 2048 : index
+  %c0 = index.constant 0 : index %c32 = index.constant 32 : index %c64 = index.constant 64 : index %c128 = index.constant 128 : index %c2048 = index.constant 2048 : index
   %o0 = index.constant 0 : offset %o8192 = index.constant 8192 : offset
   %lds_b = buffer.alloca<workgroup> align(16) %o8192 : buffer
   %wmma_lds = buffer.view %lds_b[%o0] : buffer -> view<4x16x32xf32>
-  %wg = kernel.workgroup.id<x> : index
+  %batch = kernel.workgroup.id<x> : index
+  %wg = kernel.workgroup.id<y> : index
   %wave_raw = kernel.subgroup.id : index %wave = index.assume %wave_raw [range(%wave_raw, 0, 3)] : index
   %lane_raw = kernel.subgroup.lane.id : index %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
   %tid = index.madd %wave, %c32, %lane : index
-  %is_wg0 = index.cmp eq, %wg, %c0 : index
+  %is_b0 = index.cmp eq, %batch, %c0 : index
+  %is_w0 = index.cmp eq, %wg, %c0 : index
+  %is_wg0 = scalar.andi %is_b0, %is_w0 : i1
   scf.if %is_wg0 {
     %z32 = scalar.constant 0 : i32
     %cw = index.assume %counter_words [range(%counter_words, 0, 512)] : index
     %cv = buffer.view %cnt[%o0] : buffer -> view<[%cw]xi32>
     scf.for %wi = [%tid to %cw step %c128] { view.store %z32, %cv[%wi] : i32, view<[%cw]xi32> }
   }
-  %nz = index.cmp ugt, %end, %c0 : index
+  %m_base = index.mul %batch, %c64 : index
+  %nz = index.cmp ult, %m_base, %end : index
   scf.if %nz {
     %qw_b = index.assume %qw [range(%qw, 32, 16384), multiple_of(%qw, 32)] : index
     %q_grps = index.div %qw_b, %c32 : index
     %is_q = index.cmp ult, %wg, %q_grps : index
     scf.if %is_q {
-      func.call @g4_dense_dec_grp_m64(%qkv_cap, %qw, %c2048, %end, %wg, %wave, %lane, %wmma_lds, %xq, %xsc, %qwb, %qkv) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
+      func.call @g4_dense_dec_grp_m64(%qkv_cap, %qw, %c2048, %end, %m_base, %wg, %wave, %lane, %wmma_lds, %xq, %xsc, %qwb, %qkv) : (index, index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
     } else {
       %z_grp = index.sub %wg, %q_grps : index
-      func.call @g4_dense_dec_grp_m64(%cap, %zw, %c2048, %end, %z_grp, %wave, %lane, %wmma_lds, %xq, %xsc, %zwb, %zb) : (index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
+      func.call @g4_dense_dec_grp_m64(%cap, %zw, %c2048, %end, %m_base, %z_grp, %wave, %lane, %wmma_lds, %xq, %xsc, %zwb, %zb) : (index, index, index, index, index, index, index, index, view<4x16x32xf32>, buffer, buffer, buffer, buffer)
     }
   }
   kernel.return
@@ -6761,7 +6780,7 @@ func.def inline @g4_head_m64_impl(%mode: index, %is_short: i1, %expanded: i1, %o
   %c48 = index.constant 48 : index %c64 = index.constant 64 : index
   %o0 = index.constant 0 : offset %o4224 = index.constant 4224 : offset %o33792 = index.constant 33792 : offset
   %o33920 = index.constant 33920 : offset %o8192 = index.constant 8192 : offset
-  %m_tile = kernel.workgroup.id<y> : index %m_base = index.mul %m_tile, %c64 : index
+  %m_tile = kernel.workgroup.id<x> : index %m_base = index.mul %m_tile, %c64 : index
   %active = index.cmp ult, %m_base, %end : index
   scf.if %active {
     %c15_i32 = scalar.constant 15 : i32 %exch = scalar.constant 16 : i32 %sw32 = scalar.constant 32 : i32
@@ -6775,7 +6794,7 @@ func.def inline @g4_head_m64_impl(%mode: index, %is_short: i1, %expanded: i1, %o
     %lane_r = kernel.subgroup.lane.id : index %lane = index.assume %lane_r [range(%lane_r, 0, 31)] : index
     %lane16 = index.rem %lane, %c16 : index %half = index.div %lane, %c16 : index
     %is_h0 = index.cmp eq, %half, %c0 : index %sel_h0 = vector.splat %is_h0 : vector<4xi1>
-    %wg_x = kernel.workgroup.id<x> : index
+    %wg_x = kernel.workgroup.id<y> : index
     %grp = scf.if %is_short -> (index) {
       %c3072 = index.constant 3072 : index %c4679 = index.constant 4679 : index
       %is_ctrl = index.cmp uge, %wg_x, %c3072 : index
@@ -7093,8 +7112,8 @@ kernel.def target(@g4g3_w32) @g4_head_m64(%live_rows: index) {
   %c128 = index.constant 128 : index %c7760 = index.constant 7760 : index
   %rp = index.add %live_rows, %c63 : index %mtiles = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c7760, %c0 : index
-  %gy = scf.select %nz, %mtiles, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  %gy = scf.select %nz, %c7760, %c0 : index
   kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer) {
   %span, %xq, %xsc, %w, %out = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg : buffer, buffer, buffer, buffer, buffer
@@ -7108,8 +7127,8 @@ kernel.def target(@g4g3_w32) @g4_head_m64_short(%live_rows: index) {
   %c128 = index.constant 128 : index %c3074 = index.constant 3074 : index
   %rp = index.add %live_rows, %c63 : index %mtiles = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c3074, %c0 : index
-  %gy = scf.select %nz, %mtiles, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  %gy = scf.select %nz, %c3074, %c0 : index
   kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%expanded: i1, %out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer) {
   %span, %xq, %xsc, %w, %out = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg : buffer, buffer, buffer, buffer, buffer
@@ -7123,8 +7142,8 @@ kernel.def target(@g4g3_w32) @g4_head_m64_extrema(%live_rows: index) {
   %c128 = index.constant 128 : index %c7760 = index.constant 7760 : index
   %rp = index.add %live_rows, %c63 : index %mtiles = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c7760, %c0 : index
-  %gy = scf.select %nz, %mtiles, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  %gy = scf.select %nz, %c7760, %c0 : index
   kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %excl_arg: buffer, %out_arg: buffer, %part_arg: buffer) {
   %span, %xq, %xsc, %w, %excl, %out, %part = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %excl_arg, %out_arg, %part_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
@@ -7138,8 +7157,8 @@ kernel.def target(@g4g3_w32) @g4_head_m64_bmax(%live_rows: index) {
   %c128 = index.constant 128 : index %c7760 = index.constant 7760 : index
   %rp = index.add %live_rows, %c63 : index %mtiles = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c7760, %c0 : index
-  %gy = scf.select %nz, %mtiles, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  %gy = scf.select %nz, %c7760, %c0 : index
   kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer, %bmax_arg: buffer) {
   %span, %xq, %xsc, %w, %out, %bmax = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg, %bmax_arg : buffer, buffer, buffer, buffer, buffer, buffer
@@ -7153,8 +7172,8 @@ kernel.def target(@g4g3_w32) @g4_head_m64_short_bmax(%live_rows: index) {
   %c128 = index.constant 128 : index %c3074 = index.constant 3074 : index
   %rp = index.add %live_rows, %c63 : index %mtiles = index.div %rp, %c64 : index
   %nz = index.cmp ugt, %live_rows, %c0 : index
-  %gx = scf.select %nz, %c3074, %c0 : index
-  %gy = scf.select %nz, %mtiles, %c0 : index
+  %gx = scf.select %nz, %mtiles, %c0 : index
+  %gy = scf.select %nz, %c3074, %c0 : index
   kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%out_rows: index, %x_rows: index, %span_arg: buffer, %xq_arg: buffer, %xsc_arg: buffer, %w_arg: buffer, %out_arg: buffer, %bmax_arg: buffer) {
   %span, %xq, %xsc, %w, %out, %bmax = buffer.assume.noalias %span_arg, %xq_arg, %xsc_arg, %w_arg, %out_arg, %bmax_arg : buffer, buffer, buffer, buffer, buffer, buffer

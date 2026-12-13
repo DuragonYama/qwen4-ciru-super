@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
 
@@ -165,7 +165,7 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
       %is_dp4_q = index.cmp eq, %dp_q, %c4_q : index
       %is_dp5_q = index.cmp eq, %dp_q, %c5_q : index
       %is_dp6_q = index.cmp eq, %dp_q, %c6_q : index
-      %is_dp7_q = index.cmp eq, %dp_q, %c7_q : index
+      %is_dp7_q = index.cmp uge, %dp_q, %c7_q : index
       scf.if %is_dp2_q {
         // dec_ud (M==1): 88-VGPR 2-row/wave x 8-K-block @q8_dec_g2_m1_8w for N<=2048 (195.8 GB/s ssm_out/attn_out, 2.12x kv512!)
         %is_wide_m1 = index.cmp ugt, %outputs, %c2048 : index
@@ -293,7 +293,7 @@ template.def<@flash_next.dense_q8_small_m> @flash_next_dense_q8_small_m(%split_s
     %dp_is4 = index.cmp eq, %dp_sm, %c4_dp : index
     %dp_is5 = index.cmp eq, %dp_sm, %c5_dp : index
     %dp_is6 = index.cmp eq, %dp_sm, %c6_dp : index
-    %dp_is7 = index.cmp eq, %dp_sm, %c7_dp : index
+    %dp_is7 = index.cmp uge, %dp_sm, %c7_dp : index
     %dp4_handled = scalar.andi %use_split, %dp_is4 : i1
     %dp6_handled = scalar.andi %use_split, %dp_is6 : i1
     %dp7_handled = scalar.andi %use_split, %dp_is7 : i1

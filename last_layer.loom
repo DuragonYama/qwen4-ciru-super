@@ -4,7 +4,7 @@
 
 config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
 
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
@@ -70,12 +70,16 @@ command.def public @flash_next_finish_output(%workload_count: index, %layer: ind
   %le8_mode = index.constant 5 : index
   %m32_mode = index.constant 6 : index
   %m64_mode = index.constant 7 : index
+  %m96_mode = index.constant 8 : index
+  %m128_mode = index.constant 9 : index
   %short_packet = index.cmp ne, %mode, %c0 : index
   %le4_packet = index.cmp eq, %mode, %le4_mode : index
   %m16_packet = index.cmp eq, %mode, %m16_mode : index
   %le8_packet = index.cmp eq, %mode, %le8_mode : index
   %m32_packet = index.cmp eq, %mode, %m32_mode : index
   %m64_packet = index.cmp eq, %mode, %m64_mode : index
+  %m96_packet = index.cmp eq, %mode, %m96_mode : index
+  %m128_packet = index.cmp eq, %mode, %m128_mode : index
   // A single-row recording (mode 2) has one packet row and at most one output.
   // Mode 3 bounds ordinary speculative verify packets to 0..4 rows.
   %single_packet = index.cmp eq, %mode, %single_mode : index
@@ -104,13 +108,25 @@ command.def public @flash_next_finish_output(%workload_count: index, %layer: ind
               %m64_pc = index.assume %live_packet_count [range(%live_packet_count, 0, 64)] : index
               scf.yield %m64_pc : index
             } else {
-              %other_pc = scf.if %short_packet -> (index) {
-                %short_packet_count = index.assume %live_packet_count [range(%live_packet_count, 1, 15)] : index
-                scf.yield %short_packet_count : index
+              %m96_or_other_pc = scf.if %m96_packet -> (index) {
+                %m96_pc = index.assume %live_packet_count [range(%live_packet_count, 0, 96)] : index
+                scf.yield %m96_pc : index
               } else {
-                scf.yield %live_packet_count : index
+                %m128_or_other_pc = scf.if %m128_packet -> (index) {
+                  %m128_pc = index.assume %live_packet_count [range(%live_packet_count, 0, 128)] : index
+                  scf.yield %m128_pc : index
+                } else {
+                  %other_pc = scf.if %short_packet -> (index) {
+                    %short_packet_count = index.assume %live_packet_count [range(%live_packet_count, 1, 15)] : index
+                    scf.yield %short_packet_count : index
+                  } else {
+                    scf.yield %live_packet_count : index
+                  }
+                  scf.yield %other_pc : index
+                }
+                scf.yield %m128_or_other_pc : index
               }
-              scf.yield %other_pc : index
+              scf.yield %m96_or_other_pc : index
             }
             scf.yield %m64_or_other_pc : index
           }
@@ -147,13 +163,25 @@ command.def public @flash_next_finish_output(%workload_count: index, %layer: ind
               %m64_compact_count = index.assume %live_compact_count [range(%live_compact_count, 0, 64)] : index
               scf.yield %m64_compact_count : index
             } else {
-              %other_cc = scf.if %short_packet -> (index) {
-                %short_compact_count = index.assume %live_compact_count [range(%live_compact_count, 0, 15)] : index
-                scf.yield %short_compact_count : index
+              %m96_or_other_cc = scf.if %m96_packet -> (index) {
+                %m96_compact_count = index.assume %live_compact_count [range(%live_compact_count, 0, 96)] : index
+                scf.yield %m96_compact_count : index
               } else {
-                scf.yield %live_compact_count : index
+                %m128_or_other_cc = scf.if %m128_packet -> (index) {
+                  %m128_compact_count = index.assume %live_compact_count [range(%live_compact_count, 0, 128)] : index
+                  scf.yield %m128_compact_count : index
+                } else {
+                  %other_cc = scf.if %short_packet -> (index) {
+                    %short_compact_count = index.assume %live_compact_count [range(%live_compact_count, 0, 15)] : index
+                    scf.yield %short_compact_count : index
+                  } else {
+                    scf.yield %live_compact_count : index
+                  }
+                  scf.yield %other_cc : index
+                }
+                scf.yield %m128_or_other_cc : index
               }
-              scf.yield %other_cc : index
+              scf.yield %m96_or_other_cc : index
             }
             scf.yield %m64_or_other_cc : index
           }

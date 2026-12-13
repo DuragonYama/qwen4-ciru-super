@@ -5,7 +5,7 @@
 config.decl @flash_next.heads : %value: index where [range(%value, 4, 64), multiple_of(%value, 4)]
 config.decl @flash_next.kv_heads : %value: index where [range(%value, 1, 32)]
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
 
 kernel.decl @qsa_attention_merge(%query_count: index) launch(%span: buffer, %query_gate: buffer, %partial_buffer: buffer, %output: buffer)
@@ -35,11 +35,16 @@ command.def public @qsa_split_attention(%query_count: index, %maximum_queries: i
   %c6 = index.constant 6 : index
   %c7 = index.constant 7 : index
   %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
   %is_single_pkt = index.cmp eq, %dot_pkt, %c2 : index
   %is_le4_pkt = index.cmp eq, %dot_pkt, %c3 : index
   %is_m32_pkt = index.cmp eq, %dot_pkt, %c6 : index
   %is_m64_pkt = index.cmp eq, %dot_pkt, %c7 : index
-  %is_m32_or_64 = scalar.ori %is_m32_pkt, %is_m64_pkt : i1
+  %is_m96_pkt = index.cmp eq, %dot_pkt, %c8 : index
+  %is_m128_pkt = index.cmp eq, %dot_pkt, %c9 : index
+  %is_m32_64 = scalar.ori %is_m32_pkt, %is_m64_pkt : i1
+  %is_m96_128 = scalar.ori %is_m96_pkt, %is_m128_pkt : i1
+  %is_m32_or_64 = scalar.ori %is_m32_64, %is_m96_128 : i1
   %is_gen_pkt = index.cmp eq, %dot_pkt, %c0 : index
   %is_wide = index.cmp ne, %wide_st, %c0 : index
   %q_per_kv_top = index.div %q_heads, %kv_heads : index

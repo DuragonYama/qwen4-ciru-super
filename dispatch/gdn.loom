@@ -5,9 +5,9 @@ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 21
 config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
 config.decl @flash_next.l0_capture_in_residual : %value: index where [range(%value, 0, 1)]
 config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
-config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 64)]
+config.decl @flash_next.gdn_decode_rows : %value: index where [range(%value, 0, 128)]
 config.decl @flash_next.wide_stage : %value: index where [range(%value, 0, 1)]
-config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 7)]
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 9)]
 
 func.decl pure @flash_next_l0_capture_origin(%tokens: index) -> (offset)
 func.decl pure @flash_next_capture_capacity(%tokens: index, %spans: index, %width: index) -> (index, i1)
@@ -168,10 +168,18 @@ command.def public @flash_next_gdn_state(%workload_count: index, %span_count: in
       %dp_is_narrow = index.cmp ne, %dp_g, %c0 : index
       %c6_g = index.constant 6 : index
       %c7_g = index.constant 7 : index
+      %c8_g = index.constant 8 : index
+      %c9_g = index.constant 9 : index
+      %c96_d = index.constant 96 : index
+      %c128_d = index.constant 128 : index
       %is_dp6_g = index.cmp eq, %dp_g, %c6_g : index
       %is_dp7_g = index.cmp eq, %dp_g, %c7_g : index
+      %is_dp8_g = index.cmp eq, %dp_g, %c8_g : index
+      %is_dp9_g = index.cmp eq, %dp_g, %c9_g : index
       %need_dec_rows_0 = scf.select %is_dp6_g, %c32_d, %c16 : index
-      %need_dec_rows = scf.select %is_dp7_g, %c64_d, %need_dec_rows_0 : index
+      %need_dec_rows_1 = scf.select %is_dp7_g, %c64_d, %need_dec_rows_0 : index
+      %need_dec_rows_2 = scf.select %is_dp8_g, %c96_d, %need_dec_rows_1 : index
+      %need_dec_rows = scf.select %is_dp9_g, %c128_d, %need_dec_rows_2 : index
       %dec_covers = index.cmp uge, %decode_rows, %need_dec_rows : index
       %strict_decode_only = scalar.andi %dp_is_narrow, %dec_covers : i1
       command.concurrent {
